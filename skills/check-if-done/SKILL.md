@@ -43,8 +43,9 @@ that.
 
 **Your host's name for this skill.** The probe prints `host:`. Claude Code:
 `/multi:check-if-done` · Codex: `$multi:check-if-done` · OpenCode:
-`@multi-check-if-done` or `/multi-check-if-done` · omp: `/multi-check-if-done`.
-Other multi skills follow the same pattern.
+`@multi-check-if-done` or `/multi-check-if-done` · omp: `/multi-check-if-done` ·
+agy and Devin: `/multi:check-if-done`. Other multi skills follow the same
+pattern.
 
 When the user says "no-train" or "без обучающих моделей", pass `--no-train` to every `ask.sh` call; `no-train: on` from the probe means config already enables it. Keep SAT OUT participants in the report, with the reason from their `.dead` marker.
 

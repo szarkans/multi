@@ -598,6 +598,127 @@ else
 fi
 rm -rf "$TMP/hooktree/.cognition"
 rm -f "$TMP/h/config.toml"
+
+# devin retries: the CLI marks transient deaths with "cognition.ai/retryable":
+# true — free-model rate limits, turns ending without a response. The 2026-11
+# journal audit counted 14 of 16 early devin deaths as exactly this, all
+# thrown away untreated. env -i wipes test variables, so the attempt counter
+# path is baked into the stub literally.
+cat > "$TMP/h/config.toml" <<'EOF'
+default_profile = "p"
+[backends.dv]
+type = "devin"
+models = ["swe-2-max"]
+timeout = 600
+[profiles]
+p = ["dv"]
+EOF
+cat > "$TMP/bin/devin" <<STUB
+#!/usr/bin/env bash
+n=0
+[ -f "$TMP/dvcount" ] && n=\$(cat "$TMP/dvcount")
+n=\$((n+1)); echo "\$n" > "$TMP/dvcount"
+if [ "\$n" -lt 2 ]; then
+  echo 'Error: Agent error: Reached free model rate limit. Your limit will reset in 1 seconds (at 06:27 UTC).: {' >&2
+  echo '  "cognition.ai/errorKind": "unavailable",' >&2
+  echo '  "cognition.ai/retryable": true' >&2
+  echo '}' >&2
+  exit 1
+fi
+echo "DEVIN ANSWER AFTER RETRY"
+STUB
+chmod +x "$TMP/bin/devin"
+rm -f "$TMP/dvcount"
+"$HERE/ask.sh" --question q --out-prefix "$TMP/dvr" --backend dv >/dev/null 2>&1
+if grep -q 'DEVIN ANSWER AFTER RETRY' "$TMP/dvr-dv.txt" 2>/dev/null \
+  && [ ! -e "$TMP/dvr-dv.txt.dead" ] \
+  && [ "$(cat "$TMP/dvcount")" = 2 ]; then
+  echo "ok   devin retryable rate limit: retried, answered, no dead marker"
+else
+  echo "FAIL devin retry: attempts=$(cat "$TMP/dvcount" 2>/dev/null), dead=$(cat "$TMP/dvr-dv.txt.dead" 2>/dev/null)"; fail=1
+fi
+
+# A retryable death that never recovers dies after exactly 3 attempts, not one.
+cat > "$TMP/bin/devin" <<STUB
+#!/usr/bin/env bash
+n=0
+[ -f "$TMP/dvcount" ] && n=\$(cat "$TMP/dvcount")
+n=\$((n+1)); echo "\$n" > "$TMP/dvcount"
+echo 'Error: Agent error: Reached free model rate limit. Your limit will reset in 1 seconds (at 06:27 UTC).: {' >&2
+echo '  "cognition.ai/errorKind": "unavailable",' >&2
+echo '  "cognition.ai/retryable": true' >&2
+echo '}' >&2
+exit 1
+STUB
+chmod +x "$TMP/bin/devin"
+rm -f "$TMP/dvcount"
+"$HERE/ask.sh" --question q --out-prefix "$TMP/dvd" --backend dv >/dev/null 2>&1
+if [ -s "$TMP/dvd-dv.txt.dead" ] && [ "$(cat "$TMP/dvcount")" = 3 ]; then
+  echo "ok   devin retryable forever: exactly 3 attempts, then dead"
+else
+  echo "FAIL devin retry cap: attempts=$(cat "$TMP/dvcount" 2>/dev/null)"; fail=1
+fi
+
+# empty_response names no reset time — a short fixed pause, then a real answer.
+cat > "$TMP/bin/devin" <<STUB
+#!/usr/bin/env bash
+n=0
+[ -f "$TMP/dvcount" ] && n=\$(cat "$TMP/dvcount")
+n=\$((n+1)); echo "\$n" > "$TMP/dvcount"
+if [ "\$n" -lt 2 ]; then
+  echo 'Error: Agent error: The model ended its turn without a response. Send a message to continue.: {' >&2
+  echo '  "cognition.ai/errorKind": "empty_response",' >&2
+  echo '  "cognition.ai/retryable": true' >&2
+  echo '}' >&2
+  exit 1
+fi
+echo "DEVIN ANSWER AFTER EMPTY"
+STUB
+chmod +x "$TMP/bin/devin"
+rm -f "$TMP/dvcount"
+"$HERE/ask.sh" --question q --out-prefix "$TMP/dve" --backend dv >/dev/null 2>&1
+if grep -q 'DEVIN ANSWER AFTER EMPTY' "$TMP/dve-dv.txt" 2>/dev/null \
+  && [ "$(cat "$TMP/dvcount")" = 2 ]; then
+  echo "ok   devin empty_response: fixed pause, retried, answered"
+else
+  echo "FAIL devin empty_response retry: attempts=$(cat "$TMP/dvcount" 2>/dev/null), dead=$(cat "$TMP/dve-dv.txt.dead" 2>/dev/null)"; fail=1
+fi
+
+# A non-retryable crash is never retried.
+cat > "$TMP/bin/devin" <<STUB
+#!/usr/bin/env bash
+n=0
+[ -f "$TMP/dvcount" ] && n=\$(cat "$TMP/dvcount")
+n=\$((n+1)); echo "\$n" > "$TMP/dvcount"
+echo "plain crash" >&2
+exit 7
+STUB
+chmod +x "$TMP/bin/devin"
+rm -f "$TMP/dvcount"
+"$HERE/ask.sh" --question q --out-prefix "$TMP/dvn" --backend dv >/dev/null 2>&1
+if [ -s "$TMP/dvn-dv.txt.dead" ] && [ "$(cat "$TMP/dvcount")" = 1 ]; then
+  echo "ok   devin non-retryable crash: one attempt, no retry"
+else
+  echo "FAIL non-retryable retried: attempts=$(cat "$TMP/dvcount" 2>/dev/null)"; fail=1
+fi
+
+# "Feature not available in your country" is the CLI's own service line on
+# stdout at exit 0 — a dead run wearing an answer's clothes, never a review.
+cat > "$TMP/bin/devin" <<'STUB'
+#!/usr/bin/env bash
+printf 'exec is denied — I will work with file tools.Reading the key files.Feature not available in your country.\n'
+exit 0
+STUB
+chmod +x "$TMP/bin/devin"
+"$HERE/ask.sh" --question q --out-prefix "$TMP/dvc" --backend dv >/dev/null 2>&1
+if grep -q 'SERVICE ERROR' "$TMP/dvc-dv.txt.dead" 2>/dev/null \
+  && grep -q 'Feature not available' "$TMP/dvc-dv.txt.partial" 2>/dev/null; then
+  echo "ok   devin country service line: dead SERVICE ERROR, narration kept as partial"
+else
+  echo "FAIL country line: dead=$(cat "$TMP/dvc-dv.txt.dead" 2>/dev/null)"; fail=1
+fi
+rm -f "$TMP/h/config.toml"
+
 # Source guard: the runner must stay a clean-env, forced-config, non-interactive
 # reader. The stubs ignore flags, so only this catches a silent revert.
 dv_fn="$(awk '/^multi_run_devin\(\) \{/,/^\}/' "$HERE/providers.sh")"

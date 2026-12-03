@@ -35,6 +35,11 @@ chmod +x "$TMP/bin/kilo"
 printf '{"data":[{"id":"qwen/qwen3.8-27b:free","mayTrainOnYourPrompts":true}]}\n' > "$TMP/models.json"
 printf '#!/usr/bin/env bash\necho "$*" >> "$KILO_TEST_DIR/curl-called"\nexit 7\n' > "$TMP/bin/curl"; chmod +x "$TMP/bin/curl"
 export KILO_TEST_DIR="$TMP" MULTI_HOME="$TMP/h" PATH="$TMP/bin:$PATH" MULTI_KILO_TRAINING_FIXTURE="$TMP/models.json"
+# The opencode-family config merge reads the real ~/.config/opencode/opencode.json
+# when it exists — on a machine that has one, the handed-over config gains a
+# providers key and the exact-shape assertions below fail for the wrong reason.
+# A fake HOME keeps the merge deterministic: no user config, nothing to merge.
+mkdir -p "$TMP/fakehome"; export HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config"
 # kilo is not in the built-in config, so the run tests bring their own.
 printf 'default_profile = "p"\n[backends.kilo]\ntype = "kilo"\nmodels = []\n[profiles]\np = ["kilo"]\n' > "$TMP/kcfg.toml"
 export MULTI_CONFIG="$TMP/kcfg.toml"

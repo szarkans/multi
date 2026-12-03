@@ -4,24 +4,25 @@ You are an agent reading this because a person asked you to install multi.
 Work out which harness you are, do that section only, then run the check at
 the end. Do not do the other sections.
 
-One clone serves every harness on the machine. If it is not there yet:
+Most harnesses take one command straight from GitHub — no clone needed. A
+clone is only for harnesses that take a skills directory, and for developing
+multi itself:
 
 ```bash
 git clone https://github.com/szarkans/multi ~/.claude/skills/multi
 ```
 
-Everything below assumes that path. A different path is fine, use it
-consistently.
-
 The harness decides how a skill is named. Same skills everywhere, one sigil
 different:
 
-| Harness      | You type                                  |
-| ------------ | ----------------------------------------- |
-| Claude Code  | `/multi:code-review`, `/multi:ask`, …      |
-| Codex CLI    | `$multi:code-review`, `$multi:ask`, …      |
-| OpenCode     | `@multi-code-review` or `/multi-code-review` |
-| omp          | `/multi-code-review`, `/multi-ask`, …      |
+| Harness        | You type                                    |
+| -------------- | ------------------------------------------- |
+| Claude Code    | `/multi:code-review`, `/multi:ask`, …        |
+| Codex CLI      | `$multi:code-review`, `$multi:ask`, …        |
+| OpenCode       | `@multi-code-review` or `/multi-code-review` |
+| omp            | `/multi-code-review`, `/multi-ask`, …        |
+| Antigravity    | `/multi:code-review`, `/multi:ask`, …        |
+| Devin CLI      | `/multi:code-review`, `/multi:ask`, …        |
 
 ## Claude Code
 
@@ -48,24 +49,27 @@ commands, so `$multi:<name>` from the skill list is the way in. Codex installs a
 clone, run `codex plugin remove multi@szkills` and `codex plugin add
 multi@szkills` again.
 
-## omp
+## Antigravity (agy)
 
 ```bash
-omp plugin link ~/.claude/skills/multi
+agy plugin install https://github.com/szarkans/multi
 ```
 
-or, from a marketplace, `omp plugin marketplace add szarkans/multi` and
-`omp plugin install multi@szkills`. The clone's `package.json` declares the
-extension that registers `/multi-code-review`, `/multi-ask`,
-`/multi-check-if-done`, `/multi-adhd`, `/multi-skill` and `/multi-setup`; its
-`skills/` and `agents/` are picked up from the same package. `omp plugin list`
-shows `multi` once it is installed.
+The full URL is required — the `szarkans/multi` shorthand is not an install
+target for agy. The CLI converts the plugin itself and lands it under
+`~/.gemini/config/plugins/multi`: seven skills as `/multi:<name>` (the same
+names Claude Code uses) and five reviewer agents. Reinstall the same way to
+update — the installer replaces the previous copy.
 
 ## OpenCode
 
-List the clone's `harnesses/opencode` directory under `plugins` in
-`~/.config/opencode/opencode.json` (create the file if it is missing, merge if
-it exists), with the absolute path to the clone:
+```bash
+opencode plugin add github:szarkans/multi
+```
+
+OpenCode 2.3 or newer. Older releases, or a local clone, take a `plugins`
+entry in `~/.config/opencode/opencode.json` (create the file if it is
+missing, merge if it exists), with the absolute path to the clone:
 
 ```json
 {
@@ -80,6 +84,32 @@ Restart OpenCode. The plugin registers every multi skill as `@multi-code-review`
 work) and as `/multi-<name>` for the TUI. The names carry the `multi-` prefix, so
 another `code-review` skill on the machine does not collide with this one.
 
+## omp
+
+```bash
+omp plugin install github:szarkans/multi
+```
+
+or `omp plugin link ~/.claude/skills/multi` for a local clone, or, from a
+marketplace, `omp plugin marketplace add szarkans/multi` and
+`omp plugin install multi@szkills`. The package declares the
+extension that registers `/multi-code-review`, `/multi-ask`,
+`/multi-check-if-done`, `/multi-adhd`, `/multi-skill` and `/multi-setup`; its
+`skills/` and `agents/` are picked up from the same package. `omp plugin list`
+shows `multi` once it is installed.
+
+## Devin CLI
+
+```bash
+devin plugins install szarkans/multi
+```
+
+A skills-only install: the seven skills land as `/multi:<name>` slash
+commands. One quirk to warn the person about honestly: Devin also reads the
+repo's root `AGENTS.md` and injects it as an always-on rule — that file holds
+the project's own development rules, which are harmless but useless in a
+user's session. `devin plugins update multi` re-fetches the latest version.
+
 ## Gemini CLI
 
 ```bash
@@ -90,16 +120,19 @@ Gemini activates a skill itself when the request matches it.
 
 ## Any other harness that reads SKILL.md
 
-Point it at `~/.claude/skills/multi/skills` the way it takes a skills
-directory (a config entry, or one symlink per skill into `~/.agents/skills`).
-Every SKILL.md in there says what to run first.
+`npx skills add szarkans/multi` covers every skills.sh-compatible agent and
+lets it pick skills one by one. Or point the harness at
+`~/.claude/skills/multi/skills` the way it takes a skills directory (a config
+entry, or one symlink per skill into `~/.agents/skills`). Every SKILL.md in
+there says what to run first.
 
 ## Check
 
-Run the probe from the clone:
+Run the probe from wherever the plugin landed:
 
 ```bash
-~/.claude/skills/multi/scripts/probe.sh
+~/.claude/skills/multi/scripts/probe.sh        # the clone
+~/.gemini/config/plugins/multi/scripts/probe.sh # agy
 ```
 
 It prints `scripts-dir:`, the harness it thinks it is in (`host:`), the config

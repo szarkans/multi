@@ -37,6 +37,38 @@ codex plugin marketplace add szarkans/multi
 codex plugin add multi@szkills
 ```
 
+**antigravity (agy)**
+
+```bash
+agy plugin install https://github.com/szarkans/multi
+```
+
+**opencode** (2.3+)
+
+```bash
+opencode plugin add github:szarkans/multi
+```
+
+**omp**
+
+```bash
+omp plugin install github:szarkans/multi
+```
+
+**devin cli**
+
+```bash
+devin plugins install szarkans/multi
+```
+
+**gemini cli**
+
+```bash
+gemini extensions install https://github.com/szarkans/multi
+```
+
+**any other harness that reads skills** — `npx skills add szarkans/multi`, or point it at the repo's `skills/` dir. same seven skills everywhere; the command name differs per harness (`/multi:…`, `$multi:…`, `@multi-…`, `/multi-…`) and the skill tells you yours. per-harness details live in [INSTALL.md](INSTALL.md).
+
 restart the host, then run `/multi:setup`. the setup skill checks your installed CLIs, creates the config and helps connect reviewers.
 
 then ask:

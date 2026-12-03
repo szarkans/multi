@@ -142,6 +142,7 @@ names = os.listdir(arc)
 assert "rev-my-router.txt.transcript.jsonl" in names, names
 assert not any("snapshot" in n for n in names), names
 assert "rev-gemini.txt.dead" in names, names
+assert "verdict.json" in names, names
 assert row["verdict"]["findings"][0]["bucket"] == "verified", row["verdict"]
 assert o.get("buckets") == {"verified": 1}, o.get("buckets")
 assert o["findings"][0].get("bucket") == "verified", o["findings"]
@@ -154,6 +155,69 @@ PY
 # upsert: collecting again must keep exactly one row per (run_dir, prefix)
 python3 "$HERE/journal.py" "$R" >/dev/null
 rows=$(grep -c . "$IDX" 2>/dev/null); say "re-collect upserts" "$rows" 2
+
+# --- parser strictness: truncation can't happen, template copies survive ---
+python3 - "$HERE/journal.py" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1].rsplit("/", 1)[0])
+import importlib.util
+spec = importlib.util.spec_from_file_location("journal", sys.argv[1])
+j = importlib.util.module_from_spec(spec); spec.loader.exec_module(j)
+
+def files(txt):
+    return [(f["file"], f["line"]) for f in j.findings(txt)]
+
+# the exact corruption class from the production index: whitespace inside the
+# path must NOT yield a truncated one-letter capture — no match is honest
+assert files("install.s h:32 | HIGH | x") == [], files("install.s h:32 | HIGH | x")
+# a wrap continuation line is not a finding either
+assert files("install.\nsh:32 | HIGH | x".split("\n", 1)[1]) == []
+# normal shapes all survive
+assert files("install.sh:32 | HIGH | x") == [("install.sh", 32)]
+assert files("engine/tasks.py:387 | HIGH | x") == [("engine/tasks.py", 387)]
+assert files("- install.sh:32 | HIGH | x") == [("install.sh", 32)]
+assert files("1. install.sh:32 | HIGH | x") == [("install.sh", 32)]
+assert files("[codex] install.sh:32 | HIGH | x") == [("install.sh", 32)]
+# the literal template copies models produce
+assert files("FILE: engine/nudge.py:59 | LOW | x") == [("engine/nudge.py", 59)]
+assert files("FILE:engine/tasks.py:387 | HIGH | x") == [("engine/tasks.py", 387)]
+# the truly broken template copy (only LINE substituted) is junk, not data
+assert files("FILE:885 | LOW | x") == []
+# bare extensionless names are the documented price of honesty
+assert files("Makefile:12 | LOW | x") == []
+print("ok   parser strictness")
+PY
+[ $? -eq 0 ] || fail=1
+
+# --- --reparse repairs rows written by the old lenient parser --------------
+R3="$TMP/run3x"; mkdir -p "$R3"
+echo "opencode" > "$R3/rev.run"; echo "opencode 5" >> "$R3/rev.run"
+printf 'lab/ops/real-script.sh:5 | HIGH | real claim here\n' > "$R3/rev-opencode.txt"
+printf '[multi] opencode model oc/test-model\n' > "$R3/rev-opencode.txt.log"
+python3 "$HERE/journal.py" "$R3" >/dev/null
+# corrupt the row the way the old parser would have: path truncated to "h"
+python3 - "$IDX" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+for r in rows:
+    if r["prefix"] == "rev" and "run3x" in r["run_dir"]:
+        for b in r["backends"]:
+            if b["findings"]:
+                b["findings"][0]["file"] = "h"
+with open(sys.argv[1], "w") as f:
+    for r in rows:
+        f.write(json.dumps(r) + "\n")
+PY
+MULTI_JOURNAL_DIR="$TMP/h/journal" python3 "$HERE/journal.py" --reparse >/dev/null
+python3 - "$IDX" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+row = [r for r in rows if "run3x" in r["run_dir"]][0]
+f = row["backends"][0]["findings"][0]
+assert f["file"] == "lab/ops/real-script.sh", f
+print("ok   --reparse repairs truncated rows")
+PY
+[ $? -eq 0 ] || fail=1
 
 # --stats renders a scoreboard from the rows collected above
 MULTI_JOURNAL_DIR="$TMP/h/journal" python3 "$HERE/journal.py" --stats > "$TMP/stats.out" 2>&1

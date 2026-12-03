@@ -125,9 +125,11 @@ reviewer runs on this same target and owns all of that.
 ${FOCUS}${CTX}
 ${SCOPE_RULE} Do not run the build or the tests.
 
-Output one block per finding, most severe first, and nothing else:
+Output one block per finding, most severe first, and nothing else. One line
+per finding, in exactly this shape — a real repo-relative path, a real line
+number, one of HIGH|MEDIUM|LOW, then the claim — like this example:
 
-FILE:LINE | HIGH|MEDIUM|LOW | what is wrong and the concrete case where it bites
+engine/tasks.py:387 | HIGH | what is wrong and the concrete case where it bites
 
 If nothing is genuinely wrong, output exactly: No issues found."
 

@@ -223,9 +223,34 @@ codex plugin marketplace add szarkans/multi
 codex plugin add multi@szkills
 ```
 
+antigravity (agy)
+```bash
+agy plugin install https://github.com/szarkans/multi
+```
+
+opencode (2.3+)
+```bash
+opencode plugin add github:szarkans/multi
+```
+
+omp
+```bash
+omp plugin install github:szarkans/multi
+```
+
+devin cli
+```bash
+devin plugins install szarkans/multi
+```
+
+gemini cli
+```bash
+gemini extensions install https://github.com/szarkans/multi
+```
+
 <h3 align="center">其他宿主</h3>
 
-直接让你的 agent 干这事就行，哈哈：
+`npx skills add szarkans/multi` 覆盖所有能读 SKILL.md 的宿主。或者直接让你的 agent 干这事就行，哈哈：
 
 ```
 Fetch and follow instructions from https://raw.githubusercontent.com/szarkans/multi/main/INSTALL.md

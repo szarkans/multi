@@ -4,6 +4,8 @@
     journal.py <run-dir> [--prefix NAME]   archive a run and upsert its index row
     journal.py --stats [--journal DIR]     per-model scoreboard from the index
     journal.py --path                      where the journal lives
+    journal.py --reparse                   re-extract findings of archived answers
+                                           with the current parser, rewrite the index
 
 Why it exists: a run's files sit in /tmp/multi and are swept after a week, so
 "which model actually earns its place" could never be answered from history.
@@ -43,7 +45,7 @@ INDEX = "index.jsonl"
 # The roster's own files plus every per-backend answer and sidecar a run can
 # leave. *.running and *.lock are transient state, never archived; snapshot
 # dirs and .kilo-training are skipped by shape (dirs, and the name).
-SHARED_FILES = ("copy-path", "ctx.md", "ask.log", "report.md")
+SHARED_FILES = ("copy-path", "ctx.md", "ask.log", "report.md", "verdict.json")
 
 
 def journal_dir():
@@ -235,9 +237,17 @@ def tokens_headless(out):
     return t if seen else None
 
 
+# Strict prefixes only: a bullet, a number, a bracketed author tag, or the
+# literal "FILE:" some models copy out of the prompt template. The old regex
+# accepted ANY token plus whitespace as an "author tag" — so when a finding
+# line was wrapped or spaced inside the path ("install.s h:32"), the tag group
+# ate the real path prefix and the capture became a truncated tail ("h").
+# The path itself must contain a dot or a slash: no capture can ever be a
+# bare letter again, at the price of missing extensionless files (Makefile).
 FINDING = re.compile(
-    r"^\s*(?:\d+[.)]\s*)?(?:[\[\(]?[^\s|\]]*[\]\)]?\s+)?"     # optional bullet / author tag
-    r"`?([A-Za-z0-9_./\-]+):(\d+)`?\s*\|\s*"                  # file:line |
+    r"^\s{0,6}(?:[-*•]\s+)?(?:\d+[.)]\s+)?(?:\[[^\s\]|\[]{1,40}\]\s+)?"  # bullet / number / [author]
+    r"(?:FILE:\s*)?"                                        # literal template copy
+    r"`?((?=[A-Za-z0-9_./\-]*[./])[A-Za-z0-9_./\-]+):(\d+)`?\s*\|\s*"    # file:line |
     r"(CRITICAL|HIGH|MEDIUM|LOW)\b[^|]*\|\s*(.+)$", re.I | re.M)
 
 
@@ -554,6 +564,77 @@ def stats(jdir):
     return 0
 
 
+def reparse(jdir):
+    """Re-extract findings of every archived answer with the CURRENT parser
+    and rewrite the index rows in place. Exists because rows were once written
+    by a parser that truncated paths to one letter, and some were parsed from
+    answer files a newer run later overwrote — the archive is the best truth
+    left. Verdict buckets are re-merged afterwards so the judge's annotations
+    survive. Rows whose archived answer is gone keep their findings as they
+    are — guessing would be worse than stale."""
+    path = os.path.join(jdir, INDEX)
+    if not os.path.isfile(path):
+        print("no journal yet: %s" % path)
+        return 0
+    # The whole read-modify-write sits under the same .lock upsert() takes:
+    # ask.sh collects into the journal at the end of every run, and a collect
+    # finishing mid-reparse must not be overwritten by the older snapshot of
+    # the index this rewrite carries.
+    lock_path = os.path.join(jdir, ".lock")
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _reparse_locked(jdir, path)
+
+
+def _reparse_locked(jdir, path):
+    rows, changed_rows, changed_findings, missing = [], 0, 0, 0
+    for line in read_lines(path):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        arch = row.get("archive")
+        prefix = row.get("prefix")
+        dirty = False
+        for b in row.get("backends") or []:
+            if b.get("status") != "ok":
+                continue
+            apath = os.path.join(jdir, arch or "", "%s-%s.txt" % (prefix, b.get("suffix")))
+            if not arch or not os.path.isfile(apath):
+                missing += 1
+                continue
+            new = findings(read(apath))
+            old = [{"file": f.get("file"), "line": f.get("line"),
+                    "severity": f.get("severity"), "claim": f.get("claim")}
+                   for f in b.get("findings") or []]
+            if new != old:
+                changed_findings += abs(len(new) - len(old)) or 1
+                b["findings"] = new
+                b["findings_count"] = len(new)
+                dirty = True
+        backs = row.get("backends") or []
+        if row.get("verdict"):
+            # merge_verdict never overwrites a finding's existing bucket, so
+            # the stale ones have to go before the re-merge — they were joined
+            # against the pre-reparse findings.
+            for b in backs:
+                for f in b.get("findings") or []:
+                    f.pop("bucket", None)
+            merge_verdict(backs, row["verdict"])
+        if dirty:
+            changed_rows += 1
+        rows.append(json.dumps(row, ensure_ascii=False))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(rows) + "\n")
+    os.replace(tmp, path)
+    print("reparse: %d rows rewritten, %d of them changed (%d findings affected), %d archived answers missing" % (
+        len(rows), changed_rows, changed_findings, missing))
+    return 0
+
+
 def main(argv):
     args = argv[1:]
     jdir = journal_dir()
@@ -569,6 +650,8 @@ def main(argv):
         return 0
     if args[0] == "--stats":
         return stats(jdir)
+    if args[0] == "--reparse":
+        return reparse(jdir)
     run_dir = os.path.abspath(args[0])
     prefix_only = None
     if "--prefix" in args:

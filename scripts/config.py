@@ -94,8 +94,12 @@ DEFAULT_TOML = """\
 # api_key_env: the variable in providers.env holding the key; defaults to
 #   <NAME>_API_KEY, e.g. OPENROUTER_API_KEY. Set it with: setup.sh set <NAME>
 # timeout: seconds per run, default 300 (claude, claude-headless and devin: 1800, a ceiling).
-#   ask.sh --timeout N raises every backend to at least N for that run (the
-#   review skill passes 2400) and never lowers one. stall (opencode, kilo,
+#   Per MODEL, not per backend: a fallback chain of two models may legitimately
+#   take 2x timeout in the worst case (measured 2026-11: review runs of 4801s
+#   on a 2400s budget) — that is the price of a fallback that always gets its
+#   full chance, so pick short chains for patient reviews. ask.sh --timeout N
+#   raises every backend to at least N for that run (the review skill passes
+#   2400) and never lowers one. stall (opencode, kilo,
 #   claude, claude-headless): seconds of silence before the model is declared dead,
 #   default 180 (claude, claude-headless: 600 without its transcript growing).
 #

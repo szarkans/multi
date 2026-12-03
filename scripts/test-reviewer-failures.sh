@@ -535,5 +535,32 @@ sed -i.bak 's/"busy", "ok", "later"/"busy"/' "$MULTI_HOME/config.toml"
 bash "$TREE/scripts/ask.sh" --question q --backend openrouter --out-prefix "$TMP/sb" >/dev/null 2>&1
 say "all busy: the marker carries the codes" "$(grep -c 'ALL POOLS BUSY — tried busy (RATE LIMITED (HTTP 429))' "$TMP/sb-openrouter.txt.dead")" "1"
 
+# Claude Code prints API-level failures (429 quota, account blocks) on STDOUT
+# and can still exit 0. Before the API ERROR check the runner appended its
+# "answered by" tail to the error page, and the journal counted a dead run as
+# ok — the 2026-11 audit found 121 archived "answers" that are nothing but
+# this line. The error page must move to .partial and the backend must die.
+echo "== an API Error page on stdout is a dead backend, never an answer =="
+cat > "$TMP/bin/claude" <<'STUB'
+#!/usr/bin/env bash
+echo "API Error: Request rejected (429) · Rate limit exceeded: free-models-per-day"
+exit 0
+STUB
+chmod +x "$TMP/bin/claude"
+printf 'default_profile = "p"\n[backends.openrouter]\ntype = "claude-headless"\nbase_url = "https://openrouter.ai/api"\nmodels = ["m"]\ntimeout = 20\n[profiles]\np = ["openrouter"]\n' > "$MULTI_HOME/config.toml"
+bash "$TREE/scripts/ask.sh" --question q --backend openrouter:m --out-prefix "$TMP/ae" >/dev/null 2>&1
+say "api error page: backend marked dead" "$([ -e "$TMP/ae-openrouter.txt.dead" ] && echo yes || echo no)" "yes"
+say "api error page: reason names API ERROR" "$(grep -c 'API ERROR' "$TMP/ae-openrouter.txt.dead")" "1"
+say "api error page: no answered-by tail" "$(grep -c 'answered by' "$TMP/ae-openrouter.txt")" "0"
+say "api error page: error text kept as partial" "$(grep -c 'Rate limit exceeded' "$TMP/ae-openrouter.txt.partial" 2>/dev/null)" "1"
+# a real answer that merely QUOTES an api error deeper in the text is still an answer
+cat > "$TMP/bin/claude" <<'STUB'
+#!/usr/bin/env bash
+printf 'x.sh:1 | LOW | the retry loop swallows the API Error: string and reports success\n'
+STUB
+chmod +x "$TMP/bin/claude"
+bash "$TREE/scripts/ask.sh" --question q --backend openrouter:m --out-prefix "$TMP/aq" >/dev/null 2>&1
+say "quoted api error mid-answer: stays an answer" "$(grep -c 'answered by openrouter model m' "$TMP/aq-openrouter.txt")" "1"
+
 [ $fail -eq 0 ] && echo "ALL PASS" || echo "FAILURES"
 exit $fail

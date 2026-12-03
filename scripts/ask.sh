@@ -275,13 +275,62 @@ run_codex_one() {
 # small_model is the model in use: title/summary calls otherwise go to the
 # CLI's own small model, which nobody vetted for training.
 opencode_config() { # opencode_config <model>
-  "$(multi_python)" -c 'import json, sys
+  "$(multi_python)" -c 'import json, os, sys
 c = json.load(open(sys.argv[1]))
 c["small_model"] = sys.argv[3]
 p = c["agent"]["multi-readonly"]["permission"]
 p["shell"] = p["bash"]  # OpenCode 2.0 renamed the tool; Kilo still calls it bash
 if sys.argv[2]:
     c["agent"]["multi-readonly"]["permission"]["external_directory"] = {sys.argv[2] + "/*": "allow"}
+# The run executes with OPENCODE_CONFIG_DIR pointed at an empty dir, which
+# hides the user'"'"'s global opencode.json — and with it the custom provider
+# definitions (go-b, numes, ...) the configured model names resolve through.
+# They are the one legitimate thing in that file for a reviewer run, so they
+# cross here, key by key and nothing else: plugins, instructions, skills and
+# permission grants stay behind the wall.
+home = os.path.expanduser("~")
+candidates = []
+if os.environ.get("OPENCODE_CONFIG_DIR"):
+    candidates.append(os.path.join(os.environ["OPENCODE_CONFIG_DIR"], "opencode.json"))
+if os.environ.get("XDG_CONFIG_HOME"):
+    candidates.append(os.path.join(os.environ["XDG_CONFIG_HOME"], "opencode", "opencode.json"))
+candidates.append(os.path.join(home, ".config", "opencode", "opencode.json"))
+candidates += [p[:-5] + ".jsonc" for p in list(candidates)]  # jsonc is the documented second form
+import re
+def strip_jsonc(text):
+    # string-aware: a naive regex eats the // inside "https://..." and every
+    # baseURL with it, which is most real configs.
+    out, i, n, instr = [], 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if instr:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if ch == "\"": instr = False
+            i += 1; continue
+        if ch == "\"":
+            instr = True; out.append(ch); i += 1; continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n": i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"): i += 1
+            i += 2; continue
+        out.append(ch); i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+for path in candidates:
+    try:
+        user = json.loads(strip_jsonc(open(path).read()))
+    except (OSError, ValueError):
+        continue
+    if not isinstance(user, dict):
+        continue
+    for key in ("providers", "provider"):
+        if isinstance(user.get(key), dict):
+            c[key] = user[key]
+    break
 print(json.dumps(c))' "$SELF_DIR/opencode-readonly.json" "$MULTI_READ_DIR" "$1"
 }
 
@@ -336,19 +385,33 @@ run_opencode_one() { # run_opencode_one <out> <model> <fallback,csv> <name> [ope
       stalled=0
       elapsed=0
       : > "$raw"
+      # mktemp, never mkdir -p: the config dir must be empty by construction —
+      # a reused or pre-planted one would load as the global config, plugins
+      # included, which is the hole this wall exists to close. Created for
+      # both binaries so the env below never points at a missing dir.
+      ocfg="$(mktemp -d "${PREFIX}.ocfg.XXXXXX")"
       if [ "$bin" = kilo ]; then
         set -- run --pure --agent multi-readonly --format json -m "$used" ${effort:+--variant "$effort"} --dir "$REPO_DIR"
       else
         # OpenCode 2.0's default client talks to a shared background service,
         # which never sees the env below ("Agent not found: multi-readonly");
-        # --standalone runs a private server that does. 2.0 has no --pure, so
-        # the user's own global plugins load; the reviewed repo's do not, as
-        # OPENCODE_DISABLE_PROJECT_CONFIG drops its whole config. The dispatch
-        # below already runs this in $REPO_DIR, which replaces --dir.
+        # --standalone runs a private server that does. The config dir is a
+        # fresh empty one per run: without it opencode loads the user's global
+        # opencode.json, and with it every plugin, skill and instruction the
+        # user ever installed — measured 2026-12-02 on a live run: aimi-guards,
+        # dont-forget, two orca status plugins and ~/.agents/AGENTS.md all
+        # loaded inside the reviewer, and the journal shows 192 dont-forget
+        # calls by review backends. OPENCODE_CONFIG_DIR points it at nothing,
+        # OPENCODE_DISABLE_CLAUDE_CODE keeps ~/.claude out (CLAUDE.md, skills),
+        # and the provider definitions the models resolve through cross
+        # deliberately, merged into the config content by opencode_config().
+        # HOME stays real on purpose: provider credentials live in opencode's
+        # own database under it, and a fake HOME would sign every backend out.
         set -- run --standalone --agent multi-readonly --format json -m "$used${effort:+#$effort}"
       fi
       # Kilo is an OpenCode fork with KILO_* names; both sets are harmless to either.
       OPENCODE_DISABLE_PROJECT_CONFIG=1 KILO_DISABLE_PROJECT_CONFIG=1 \
+        OPENCODE_CONFIG_DIR="$ocfg" OPENCODE_DISABLE_CLAUDE_CODE=1 \
         OPENCODE_CONFIG_CONTENT="$cfg" KILO_CONFIG_CONTENT="$cfg" \
         GIT_OPTIONAL_LOCKS=0 \
         multi_timeout "$MULTI_BACKEND_TIMEOUT" "$bin" "$@" "$QUESTION" > "$raw" 2>&1 &

@@ -30,6 +30,8 @@ host_from_ancestors() {
       opencode|opencode2|opencode-*) printf '%s\n' opencode; return 0 ;;
       omp|omp-*) printf '%s\n' omp; return 0 ;;
       codex|codex-*) printf '%s\n' codex; return 0 ;;
+      agy|agy-*|antigravity|antigravity-*) printf '%s\n' agy; return 0 ;;
+      devin|devin-*) printf '%s\n' devin; return 0 ;;
       claude|claude-*) printf '%s\n' claude-code; return 0 ;;
     esac
     pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
@@ -42,6 +44,8 @@ host_from_markers() {
   if [ -n "${OPENCODE_PID:-}" ]; then printf '%s\n' opencode; return 0; fi
   if [ -n "${CODEX_THREAD_ID:-}" ]; then printf '%s\n' codex; return 0; fi
   if [ "${OMPCODE:-}" = 1 ]; then printf '%s\n' omp; return 0; fi
+  # Antigravity (agy) exports this into every tool shell it spawns.
+  if [ "${ANTIGRAVITY_AGENT:-}" = 1 ]; then printf '%s\n' agy; return 0; fi
   # CLAUDE_CODE_SESSION_ID is the variable this repository already reads
   # (scripts/run-dir.sh), and it is set even where the other two are not.
   if [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] || [ -n "${CLAUDE_CODE_ENTRYPOINT:-}" ] || [ "${CLAUDECODE:-}" = 1 ]; then

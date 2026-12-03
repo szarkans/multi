@@ -1110,6 +1110,15 @@ PY
   elif [ ! -s "$out" ]; then
     local tr2; tr2="$(multi_child_transcript "$sid")"
     multi_fail_backend "$out" "$name: NO OUTPUT — model=${model:-<default>} exit=$rc (stderr in $log)${tr2:+, transcript in $tr2}$(multi_headless_banner_note "$log")" "$log"
+  elif [ "$(head -c 10 "$out")" = "API Error:" ]; then
+    # Claude Code prints API-level failures (429 quota, account blocks,
+    # verification holds) on STDOUT and can still exit 0 — the run's file then
+    # holds an error page wearing an answer's clothes, and until this check it
+    # got the "answered by" tail and counted as ok. This is not model prose:
+    # stderr goes to the log, so the only writer left on stdout at byte zero
+    # with this exact signature is the CLI itself. Measured in the journal:
+    # 121 archived "answers" that are nothing but this line.
+    multi_fail_backend "$out" "$name: API ERROR — model=${model:-<default>} exit=$rc: $(head -1 "$out" | cut -c1-200) — the run never happened; the error page is kept in ${out}.partial$(multi_headless_banner_note "$log")" "$log"
   else
     echo "[multi] answered by $name model ${model:-<default>}" >> "$out"
     [ -z "$skipped" ] || echo "[multi] $name pools skipped before it: $skipped" >> "$out"
@@ -1331,17 +1340,61 @@ multi_run_devin() {
   # -p carries no positional prompt: "[PROMPT]..." after `--` is the only form
   # that tolerates the other flags (measured: `devin -p --model X "prompt"`
   # rejects the word as a PATH and exits 2).
-  multi_timeout "$MULTI_BACKEND_TIMEOUT" env -i "${envs[@]}" \
-    "$bin" -p --permission-mode auto --respect-workspace-trust false \
-      --config "$h/devin-readonly.json" \
-      ${model:+--model "$model"} \
-      -- "$prompt" \
-      < /dev/null > "$out" 2> "$log"
-  rc=$?
+  #
+  # The retry loop: the CLI itself marks its transient deaths — free-model
+  # rate limits and turns that ended without a response — with
+  # "cognition.ai/retryable": true on stderr (the 2026-11 journal audit: 14 of
+  # 16 early devin deaths were exactly this, all thrown away untreated). Two
+  # retries at most, each inside the SAME overall budget: every attempt gets
+  # what is left of MULTI_BACKEND_TIMEOUT, never a fresh clock, and the wait
+  # itself must leave the retried run at least two minutes to work in.
+  local start=$SECONDS attempt=0 elapsed budget backoff wait_m wait_s
+  while :; do
+    attempt=$((attempt+1))
+    elapsed=$((SECONDS - start))
+    budget=$((MULTI_BACKEND_TIMEOUT - elapsed))
+    [ "$budget" -gt 10 ] || break
+    multi_timeout "$budget" env -i "${envs[@]}" \
+      "$bin" -p --permission-mode auto --respect-workspace-trust false \
+        --config "$h/devin-readonly.json" \
+        ${model:+--model "$model"} \
+        -- "$prompt" \
+        < /dev/null > "$out" 2> "$log"
+    rc=$?
+    # Only the CLI's own retryable marker triggers a retry, and a timeout
+    # never does: a timed-out run was working, and re-running it re-reads
+    # everything for the same clock it just proved insufficient. A finished
+    # run is never retried either, however its log reads.
+    [ "$rc" -eq 0 ] && [ -s "$out" ] && break
+    grep -q '"cognition.ai/retryable": *true' "$log" 2>/dev/null || break
+    [ "$rc" -ne 124 ] || break
+    [ "$attempt" -lt 3 ] || break
+    # The wait comes from the error text where it names one ("reset in N
+    # minutes/seconds"); an empty_response names none and gets a short fixed
+    # pause. Capped at ten minutes — past that the review is dead anyway.
+    backoff=10
+    wait_m="$(sed -n 's/.*reset in \([0-9][0-9]*\) minutes.*/\1/p' "$log" | head -1)"
+    wait_s="$(sed -n 's/.*reset in \([0-9][0-9]*\) seconds.*/\1/p' "$log" | head -1)"
+    [ -z "$wait_s" ] || backoff=$((wait_s + 5))
+    [ -z "$wait_m" ] || backoff=$((wait_m * 60 + 15))
+    [ "$backoff" -le 600 ] || backoff=600
+    elapsed=$((SECONDS - start))
+    [ $((elapsed + backoff + 120)) -lt "$MULTI_BACKEND_TIMEOUT" ] || break
+    echo "[multi] $name: retryable error — retrying in ${backoff}s (attempt $((attempt+1)) of 3)" | tee -a "$log" >&2
+    sleep "$backoff"
+  done
   rm -rf "$h"
   printf '[multi] %s model %s effort=unsupported (Devin encodes effort in the model name — swe-2-max vs swe-2-max-lightning, not a flag)\n' "$name" "${model:-<default>}" >> "$log"
   if [ "$rc" -eq 124 ]; then
     multi_fail_backend "$out" "$name: TIMEOUT after ${MULTI_BACKEND_TIMEOUT}s${model:+ — model=$model}" "$log"
+  elif [ -s "$out" ] && head -5 "$out" | grep -q 'Feature not available in your country'; then
+    # The CLI prints this service line onto stdout mid-narration and exits 0:
+    # the file holds the first sentences of a review that never happened, and
+    # counted as ok until the 2026-11 audit found it. Not a finding, not the
+    # model's prose — a dead run. First lines only: a legitimate review may
+    # quote the string further down (a review of this very change does), and
+    # that is an answer, not a service notice.
+    multi_fail_backend "$out" "$name: SERVICE ERROR — the CLI ended the run with 'Feature not available in your country'${model:+ — model=$model}; the partial narration is kept in ${out}.partial" "$log"
   elif [ ! -s "$out" ]; then
     multi_fail_backend "$out" "$name: NO OUTPUT${model:+ — model=$model} exit=$rc (stderr in $log)" "$log"
   elif [ "$rc" -ne 0 ]; then

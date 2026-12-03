@@ -13,7 +13,7 @@ TREE="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 fail=0
 say(){ if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: got '$2' want '$3'"; fail=1; fi; }
 
-CLEAR="env -u OMPCODE -u OPENCODE -u OPENCODE_PID -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CODEX_THREAD_ID -u CODEX_HOME -u CODEX_SANDBOX"
+CLEAR="env -u OMPCODE -u OPENCODE -u OPENCODE_PID -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CODEX_THREAD_ID -u CODEX_HOME -u CODEX_SANDBOX -u ANTIGRAVITY_AGENT"
 # Run one function from host-detect.sh in a clean environment; extra args are
 # env assignments.
 run() {
@@ -33,11 +33,13 @@ chmod +x "$BIN/inner.sh"
 cp "$(command -v bash)" "$BIN/neutral"
 cp "$(command -v bash)" "$BIN/codex-zz"
 cp "$(command -v bash)" "$BIN/opencode-zz"
+cp "$(command -v bash)" "$BIN/agy-zz"
 
 echo "== markers, most specific first =="
 say "OPENCODE_PID" "$(run host_from_markers OPENCODE_PID=4242)" "opencode"
 say "CODEX_THREAD_ID" "$(run host_from_markers CODEX_THREAD_ID=cdx-1)" "codex"
 say "OMPCODE" "$(run host_from_markers OMPCODE=1)" "omp"
+say "ANTIGRAVITY_AGENT" "$(run host_from_markers ANTIGRAVITY_AGENT=1)" "agy"
 say "CLAUDE_CODE_ENTRYPOINT" "$(run host_from_markers CLAUDE_CODE_ENTRYPOINT=cli)" "claude-code"
 say "CLAUDECODE" "$(run host_from_markers CLAUDECODE=1)" "claude-code"
 say "CODEX_SANDBOX" "$(run host_from_markers CODEX_SANDBOX=/tmp/x)" "codex"
@@ -49,6 +51,8 @@ say "a codex thread beats the omp session it was started from" "$(run host_from_
 say "an opencode pid beats the omp session it was started from" "$(run host_from_markers OMPCODE=1 OPENCODE_PID=4242)" "opencode"
 say "CODEX_HOME does not outvote CLAUDECODE" "$(run host_from_markers CODEX_HOME=/tmp/x CLAUDECODE=1)" "claude-code"
 say "a shell-exported CODEX_HOME does not outvote OMPCODE" "$(run host_from_markers CODEX_HOME=/tmp/x OMPCODE=1)" "omp"
+say "ANTIGRAVITY_AGENT beats CLAUDECODE" "$(run host_from_markers ANTIGRAVITY_AGENT=1 CLAUDECODE=1)" "agy"
+say "OMPCODE beats an inherited ANTIGRAVITY_AGENT" "$(run host_from_markers ANTIGRAVITY_AGENT=1 OMPCODE=1)" "omp"
 
 echo "== ancestors: nearest harness name wins =="
 # Copied shells under harness-like names: the marker-free case must not borrow
@@ -57,6 +61,8 @@ say "the parent decides" \
   "$($CLEAR BIN="$BIN" DET="$TREE" "$BIN/codex-zz" -c 'bash "$BIN/inner.sh" "$DET"; :')" "codex"
 say "a grandparent is found through a shell in between" \
   "$($CLEAR BIN="$BIN" DET="$TREE" "$BIN/opencode-zz" -c 'bash -c "bash \"$BIN/inner.sh\" \"$DET\"; :"; :')" "opencode"
+say "the parent decides (agy)" \
+  "$($CLEAR BIN="$BIN" DET="$TREE" "$BIN/agy-zz" -c 'bash "$BIN/inner.sh" "$DET"; :')" "agy"
 say "the nearest harness outvotes an inherited marker" \
   "$($CLEAR OMPCODE=1 CLAUDECODE=1 BIN="$BIN" DET="$TREE" "$BIN/codex-zz" -c 'bash "$BIN/inner.sh" "$DET"; :')" "codex"
 # An ancestor-free run exists only outside every harness; asserting it inside

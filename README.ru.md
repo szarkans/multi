@@ -221,9 +221,34 @@ codex plugin marketplace add szarkans/multi
 codex plugin add multi@szkills
 ```
 
+antigravity (agy)
+```bash
+agy plugin install https://github.com/szarkans/multi
+```
+
+opencode (2.3+)
+```bash
+opencode plugin add github:szarkans/multi
+```
+
+omp
+```bash
+omp plugin install github:szarkans/multi
+```
+
+devin cli
+```bash
+devin plugins install szarkans/multi
+```
+
+gemini cli
+```bash
+gemini extensions install https://github.com/szarkans/multi
+```
+
 <h3 align="center">другие хосты</h3>
 
-просто попроси своего агента сделать это, лол:
+`npx skills add szarkans/multi` накрывает всех, кто умеет читать SKILL.md. или просто попроси своего агента сделать это, лол:
 
 ```
 Fetch and follow instructions from https://raw.githubusercontent.com/szarkans/multi/main/INSTALL.md

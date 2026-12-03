@@ -38,8 +38,8 @@ that.
 
 **Your host's name for this skill.** The probe prints `host:`. Claude Code:
 `/multi:setup` · Codex: `$multi:setup` · OpenCode: `@multi-setup` or
-`/multi-setup` · omp: `/multi-setup`. Other multi skills follow the same
-pattern.
+`/multi-setup` · omp: `/multi-setup` · agy and Devin: `/multi:setup`. Other
+multi skills follow the same pattern.
 
 The user here is not assumed technical. No jargon, no walls of text, one step
 at a time, and never make them feel behind for not having done this already.

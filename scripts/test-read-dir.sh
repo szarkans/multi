@@ -23,6 +23,8 @@ cat > "$TMP/bin/opencode" <<STUB
 #!/usr/bin/env bash
 [ "\${1:-}" = models ] && { echo m; exit 0; }
 printf '%s' "\${OPENCODE_CONFIG_CONTENT:-}" > "$REC/opencode.config"
+printf '%s' "\${OPENCODE_CONFIG_DIR:-unset}" > "$REC/opencode.cfgdir"
+printf '%s' "\${OPENCODE_DISABLE_CLAUDE_CODE:-unset}" > "$REC/opencode.noclaude"
 echo "OPENCODE ANSWER"
 STUB
 cat > "$TMP/bin/claude" <<STUB
@@ -124,6 +126,61 @@ mkdir -p "$TMP/cwd/-P"
 rm -f "$REC"/*
 (cd "$TMP/cwd" && "$HERE/ask.sh" --question q --out-prefix "$TMP/dashp" --backend "openrouter:pinned/model" --read-dir "-P" >/dev/null 2>&1)
 has_pair "$REC/claude.argv" --add-dir "$(cd "$TMP/cwd/-P" && pwd -P)" && ok "--read-dir -P is the folder named -P" || bad "--read-dir -P: $(tr '\n' ' ' < "$REC/claude.argv" 2>/dev/null)"
+
+# --- the run is walled off from the user's global opencode setup ------------
+# 2026-12-02, measured live: even --standalone with project config disabled
+# loaded every user plugin (aimi-guards, dont-forget, two orca status bars)
+# and ~/.agents/AGENTS.md into the reviewer; the journal shows 192 dont-forget
+# calls by review backends. The runner answers with OPENCODE_CONFIG_DIR at a
+# fresh empty dir plus OPENCODE_DISABLE_CLAUDE_CODE — and carries the user's
+# provider definitions over deliberately, since models like go-b/* resolve
+# through them.
+rm -f "$REC"/*
+"$HERE/ask.sh" --question q --out-prefix "$TMP/iso" --backend opencode:m >/dev/null 2>&1
+cfgdir="$(cat "$REC/opencode.cfgdir" 2>/dev/null)"
+[ -n "$cfgdir" ] && [ "$cfgdir" != unset ] && [ -d "$cfgdir" ] \
+  && ok "isolation: OPENCODE_CONFIG_DIR points at a real dir" \
+  || bad "isolation: OPENCODE_CONFIG_DIR missing or not a dir: '$cfgdir'"
+[ "$(cat "$REC/opencode.noclaude" 2>/dev/null)" = "1" ] \
+  && ok "isolation: OPENCODE_DISABLE_CLAUDE_CODE=1" \
+  || bad "isolation: OPENCODE_DISABLE_CLAUDE_CODE not set: '$(cat "$REC/opencode.noclaude" 2>/dev/null)'"
+# A shared config dir must never already carry the user's files: it starts empty.
+case "$cfgdir" in "$TMP"/iso.ocfg.*) ok "isolation: config dir is per-run, beside the run files" ;; *)
+  bad "isolation: config dir not per-run: $cfgdir" ;; esac
+
+# The user's providers cross the wall; everything else in their global config
+# (plugins, permission grants, instructions) stays behind it.
+mkdir -p "$TMP/fakehome/.config/opencode"
+cat > "$TMP/fakehome/.config/opencode/opencode.json" <<'EOF'
+{
+  "providers": {"go-b": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "https://example.test/v1"}}},
+  "plugin": ["evil-plugin.js"],
+  "permission": {"bash": "allow"},
+  "instructions": ["/etc/passwd"]
+}
+EOF
+rm -f "$REC"/*
+HOME="$TMP/fakehome" XDG_CONFIG_HOME= "$HERE/ask.sh" --question q --out-prefix "$TMP/merge" --backend opencode:m >/dev/null 2>&1
+python3 - "$REC/opencode.config" <<'PY' && ok "isolation: user providers merge into the run config" || bad "isolation: user providers did NOT merge"
+import json, sys
+c = json.load(open(sys.argv[1]))
+sys.exit(0 if c.get("providers", {}).get("go-b", {}).get("options", {}).get("baseURL") == "https://example.test/v1" else 1)
+PY
+python3 - "$REC/opencode.config" <<'PY' && ok "isolation: user plugins/permissions/instructions do NOT cross" || bad "isolation: user config leaked beyond providers"
+import json, sys
+c = json.load(open(sys.argv[1]))
+leak = c.get("plugin") or c.get("instructions") or (c.get("permission") or {}).get("bash") == "allow"
+sys.exit(1 if leak else 0)
+PY
+# The read-only agent itself must be intact after the merge.
+python3 -c 'import json,sys; p=json.load(open(sys.argv[1]))["agent"]["multi-readonly"]["permission"]; sys.exit(not (p["*"]=="deny" and p["edit"]=="deny"))' "$REC/opencode.config" \
+  && ok "isolation: deny-by-default kept with merged providers" || bad "isolation: merge broke the read-only agent"
+
+# No user config at all: the run config simply carries no providers key.
+rm -rf "$TMP/fakehome/.config/opencode"; rm -f "$REC"/*
+HOME="$TMP/fakehome" XDG_CONFIG_HOME= "$HERE/ask.sh" --question q --out-prefix "$TMP/nouser" --backend opencode:m >/dev/null 2>&1
+python3 -c 'import json,sys; sys.exit("providers" in json.load(open(sys.argv[1])))' "$REC/opencode.config" \
+  && ok "isolation: no user config — no providers key invented" || bad "isolation: providers key appeared from nowhere"
 
 [ $fail -eq 0 ] && echo "ALL PASS" || echo "FAILURES"
 exit $fail
