@@ -29,8 +29,13 @@ say(){ if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: got '$2'
 echo "== .running says who, since when, for how long =="
 bash "$TREE/scripts/ask.sh" --question q --out-prefix "$TMP/r" >"$TMP/ask.log" 2>&1 &
 apid=$!
-n=0; while [ ! -s "$TMP/r-codex.txt.running" ] && [ "$n" -lt 20 ]; do sleep 0.5; n=$((n+1)); done
-read -r pid start timeout _ < "$TMP/r-codex.txt.running"
+# The launcher marks the whole roster first; only then does the child replace
+# the parent's PID with its own. Wait for that handoff, not just for a file.
+n=0; pid=""; start=0; timeout=""
+while [ "$n" -lt 20 ]; do
+  if read -r pid start timeout _ 2>/dev/null < "$TMP/r-codex.txt.running" && [ "$pid" != "$apid" ]; then break; fi
+  sleep 0.5; n=$((n+1))
+done
 say "pid is a live runner, not ask.sh itself" "$([ "$pid" != "$apid" ] && kill -0 "$pid" 2>/dev/null && echo yes || echo no)" "yes"
 say "start is an epoch near now" "$([ "$start" -gt $(( $(date +%s) - 10 )) ] && echo yes || echo no)" "yes"
 say "timeout is the backend's" "$timeout" "30"
@@ -76,6 +81,13 @@ out="$(bash "$TREE/scripts/wait.sh" --prefix "$TMP/k/x")"; rc=$?
 say "returns 0 (nothing is running)" "$rc" "0"
 say "a partial answer under a dead marker is not ok" "$(printf '%s\n' "$out" | grep -c 'FAILED: killed before it finished')" "1"
 say "unknown prefix is exit 2" "$(bash "$TREE/scripts/wait.sh" --prefix "$TMP/nothing" >/dev/null 2>&1; echo $?)" "2"
+
+echo "== the journal can still be finalizing after the last backend =="
+printf '%s\n' "$$" > "$TMP/r.lock"
+bash "$TREE/scripts/wait.sh" --prefix "$TMP/r" --max 1 > "$TMP/finalizing" 2>&1
+say "wait keeps the prefix busy until archive is ready" "$?" "1"
+say "wait explains that the prefix is still finalizing" "$(grep -c 'prefix still finalizing' "$TMP/finalizing")" "1"
+rm -f -- "$TMP/r.lock"
 
 echo "== a run beside it with a longer prefix is not this run =="
 bash "$TREE/scripts/ask.sh" --question q --backend codex --out-prefix "$TMP/r-2" >/dev/null 2>&1 &

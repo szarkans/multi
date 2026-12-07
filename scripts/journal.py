@@ -11,18 +11,15 @@ Why it exists: a run's files sit in /tmp/multi and are swept after a week, so
 "which model actually earns its place" could never be answered from history.
 The journal keeps two things per run:
 
-    $JOURNAL/<run>__<prefix>/   the run's files (answers, sidecars, prompt,
-                                diffs, reports) — everything but snapshots
-                                and live markers, which are reproducible junk
-    $JOURNAL/index.jsonl        one JSON object per (run_dir, prefix): who ran,
-                                real model after fallbacks, status and reason,
-                                seconds, tokens (per source that reports them),
-                                findings parsed out of the answer
+    $JOURNAL/<run>__<prefix>[__<diff_sha256>]/   the run's files (answers,
+                                sidecars, prompt, diffs, reports), excluding
+                                snapshot trees and live markers
+    $JOURNAL/index.jsonl        one JSON object per (run_dir, prefix, diff_sha256)
+                                with reviewer results and available provenance
 
-ask.sh calls this at the end of every run (best-effort, failures swallowed);
-the review skill calls it again after writing report.md, so the judge's
-verdict lands in the same archive. Re-running is safe: an index row is keyed
-on (run_dir, prefix) and replaced, not appended.
+ask.sh collects best-effort after the reviewers finish; the review skill
+collects again after judging. The same key updates the row and its archive;
+a different diff keeps its own row and archive. Legacy runs have a null hash.
 
 Token sources differ per backend, and the record says which one was used:
   opencode/kilo     <out>.jsonl step_finish events (input/output/reasoning/
@@ -32,12 +29,15 @@ Token sources differ per backend, and the record says which one was used:
                     per-message usage summed over distinct message ids
   gemini/agy/devin  nothing is reported — tokens stay null, honestly
 """
+from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 
 INDEX = "index.jsonl"
@@ -45,7 +45,10 @@ INDEX = "index.jsonl"
 # The roster's own files plus every per-backend answer and sidecar a run can
 # leave. *.running and *.lock are transient state, never archived; snapshot
 # dirs and .kilo-training are skipped by shape (dirs, and the name).
-SHARED_FILES = ("copy-path", "ctx.md", "ask.log", "report.md", "verdict.json")
+SHARED_FILES = ("copy-path", "ctx.md", "ask.log")
+PROVENANCE = "review.provenance.json"
+PROVENANCE_FIELDS = ("repo", "head_sha", "base_sha", "tip_sha", "diff_sha256", "manifest_sha256")
+ARBITRATION_FIELDS = ("confirmed_high", "corroborated_medium", "single_medium", "dismissed")
 
 
 def journal_dir():
@@ -87,6 +90,78 @@ def read(path):
 
 def read_lines(path):
     return read(path).splitlines()
+
+
+def json_object(path):
+    try:
+        obj = json.loads(read(path))
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def provenance_at(path):
+    if os.path.islink(path):
+        return {}
+    obj = json_object(path) or {}
+    fields = {k: obj.get(k) if isinstance(obj.get(k), str) else None
+              for k in (*PROVENANCE_FIELDS, "diff_cmd")}
+    for key in PROVENANCE_FIELDS[1:]:
+        value = fields[key]
+        pattern = r"[0-9a-fA-F]{64}" if key.endswith("sha256") else r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})"
+        fields[key] = value.lower() if value and re.fullmatch(pattern, value) else None
+    return fields if fields["diff_sha256"] else {}
+
+
+def read_provenance(run_dir, prefix, run_id):
+    # Once ask.sh has assigned a run ID, only its own validated sidecar can
+    # bind the reviewers. For legacy/manual runs, a shared pointer is only
+    # unambiguous in a directory with one roster.
+    path = prefix + ".provenance.json"
+    if run_id or os.path.lexists(path):
+        return provenance_at(path)
+    if sum(name.endswith(".run") for name in os.listdir(run_dir)) != 1:
+        return {}
+    path = os.path.join(run_dir, PROVENANCE)
+    if os.path.lexists(path):
+        return provenance_at(path)
+    copy = read(os.path.join(run_dir, "copy-path")).rstrip("\r\n")
+    return provenance_at(os.path.join(run_dir, copy, PROVENANCE)) if copy else {}
+
+
+def capture_provenance(copy, prefix):
+    """Freeze and verify the exact snapshot artifacts before launching reviewers."""
+    obj = provenance_at(os.path.join(copy, PROVENANCE))
+    if not obj:
+        raise ValueError("bad snapshot provenance")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(prefix)) as temp:
+        for name in ("diff", "manifest"):
+            src = os.path.join(copy, "review." + name)
+            if os.path.islink(src) or not os.path.isfile(src):
+                raise ValueError("missing regular snapshot artifact: " + name)
+            dest = os.path.join(temp, name)
+            shutil.copyfile(src, dest)
+            digest = hashlib.sha256()
+            with open(dest, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != obj.get(name + "_sha256"):
+                raise ValueError("snapshot artifact hash mismatch: " + name)
+        with open(os.path.join(temp, "provenance.json"), "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=True)
+            f.write("\n")
+        for name in ("diff", "manifest", "provenance.json"):
+            source = os.path.join(temp, name)
+            os.chmod(source, 0o600)
+            os.replace(source, prefix + "." + name)
+
+
+def answer_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
 
 
 def roster(prefix_path):
@@ -144,6 +219,42 @@ def model_used(txt, log, name):
         if m.group(1) == name or name in (m.group(1),):
             cand = m.group(2)
     return cand
+
+
+# Model identity wins over transport: an Anthropic model served by OpenRouter
+# is still Anthropic; Claude Code against an unknown router is not Anthropic.
+MODEL_FAMILIES = (
+    ("openai", r"(?:openai|gpt|chatgpt|codex|o[1345])(?=[-/:.]|$)"),
+    ("anthropic", r"(?:anthropic|claude|sonnet|opus|haiku)(?=[-/:.]|$)"),
+    ("google", r"(?:google|gemini|gemma)(?=[-/:.]|$)"),
+    ("deepseek", r"deepseek(?=[-/:.]|$)"),
+    ("devin", r"(?:devin|swe-2)(?=[-/:.]|$)"),
+    ("hy4", r"(?:hy4|hunyuan)(?=[-/:.]|$)"),
+    ("amazon", r"(?:amazon(?:-bedrock)?|nova|ergo)(?=[-/:.]|$)"),
+)
+NATIVE_FAMILIES = {"codex": "openai", "claude": "anthropic", "gemini": "google", "devin": "devin"}
+FAMILIES = {family for family, _ in MODEL_FAMILIES} | {"openrouter", "other"}
+
+
+def model_family(model, name, backend_type=None, route=None):
+    # Scan from the leaf first (model ID, then its namespaces). Provider IDs
+    # such as go-b and numes say nothing about the actual model weights.
+    if route == "deepseek":  # this endpoint accepts claude-* aliases for its own model
+        return "deepseek"
+    ident = (model or "").lower()
+    for part in reversed(ident.split("/")):
+        for family, stem in MODEL_FAMILIES:
+            if re.match(stem, part):
+                return family
+    name = name.lower().split("-")[0] if not name.lower().startswith("claude-headless") else "claude-headless"
+    if backend_type in NATIVE_FAMILIES or not backend_type and name in NATIVE_FAMILIES:
+        return NATIVE_FAMILIES[backend_type or name]
+    if not ident or ident == "<default>":
+        if name in FAMILIES:
+            return name
+    if route == "openrouter" or name == "openrouter" or ident.startswith("openrouter/"):
+        return "openrouter"
+    return "other"
 
 
 # --- tokens per backend type --------------------------------------------
@@ -281,15 +392,24 @@ def trains(path):
 
 def collect_backend(run_dir, prefix, suffix, secs):
     out = os.path.join(run_dir, "%s-%s.txt" % (prefix, suffix))
-    txt, log = read(out), read(out + ".log")
+    raw, log = answer_bytes(out), read(out + ".log")
+    txt = raw.decode("utf-8", errors="replace")
     status, reason = backend_status(out)
     # The suffix is the backend's CONFIG name (openrouter, my-router...), not
     # its type — so token sources are tried by the artifacts they leave:
     # a .jsonl capture means an opencode-family runner, a .sid means a
     # claude-headless child transcript, "tokens used" in stderr means codex.
     # gemini/agy/devin leave none of those and their tokens stay null.
-    name = re.sub(r"-\d+$", "", suffix)
-    model = model_used(txt, log, name)
+    kind = read(out + ".type").split()
+    backend_type = kind[0] if kind else None
+    route = kind[1] if len(kind) > 1 else None
+    name = kind[2] if len(kind) > 2 else re.sub(r"-\d+$", "", suffix)
+    if backend_type:
+        # New runs have runner-owned identity, not a string scraped from model
+        # prose (which can quote another model's header or a fallback banner).
+        model = read(out + ".model").strip() or model_used("", log, name)
+    else:
+        model = model_used(txt, log, name)
     tokens, cost, calls = None, None, None
     if os.path.isfile(out + ".jsonl"):
         tokens, cost, calls = tokens_opencode(out + ".jsonl")
@@ -297,7 +417,7 @@ def collect_backend(run_dir, prefix, suffix, secs):
         tokens = tokens_codex(log)
     if tokens is None:
         tokens = tokens_headless(out)
-    if model is None:
+    if model is None and not backend_type:
         m = re.search(r"^\[multi\] \S+ model (\S+)", log, re.M)
         model = m.group(1) if m else None
     if tokens is not None and "total" not in tokens:
@@ -312,34 +432,48 @@ def collect_backend(run_dir, prefix, suffix, secs):
         attempted = [model]
     return {
         "suffix": suffix, "backend": name, "model": model, "attempted": attempted,
+        "family": model_family(model, name, backend_type, route),
+        "answer_sha256": hashlib.sha256(raw).hexdigest() if status == "ok" and raw else None,
         "status": status, "reason": reason, "seconds": secs.get(suffix),
         "tokens": tokens, "cost": cost, "calls": calls,
         "trains": tr, "findings": found, "findings_count": len(found),
     }
 
 
-def archive(run_dir, prefix, dest):
+def archive(run_dir, prefix, names, dest, provenance, judge_files, prompt_file):
     """Copy the run's files into the journal. Files only — snapshot dirs and
     other tree copies are reproducible and huge, and stay behind."""
     os.makedirs(dest, exist_ok=True)
     copied = []
     base = os.path.basename(prefix)
+    answers = {"%s-%s.txt" % (base, suffix) for suffix in names}
+    sidecars = tuple(a + "." for a in answers)
     for name in sorted(os.listdir(run_dir)):
         src = os.path.join(run_dir, name)
-        if not os.path.isfile(src):
+        if not os.path.isfile(src) or os.path.islink(src):
             continue
-        if name in SHARED_FILES or name.endswith((".prompt.md", ".diff", ".manifest")):
+        if name in {"verdict.json", "report.md", base + ".verdict.json", base + ".report.md"}:
+            if name not in judge_files:
+                continue
+        elif name in (PROVENANCE, base + ".provenance.json"):
+            continue  # copied in canonical form below
+        elif name in SHARED_FILES or src == prompt_file:
             pass
-        elif name.startswith(base + ".") or name.startswith(base + "-"):
+        elif name.startswith(base + ".") or name in answers or name.startswith(sidecars):
             if name.endswith((".running", ".lock", ".kilo-training")) or ".tmp" in name:
                 continue
         else:
             continue
         shutil.copy2(src, os.path.join(dest, name))
         copied.append(name)
+    if provenance:
+        with open(os.path.join(dest, PROVENANCE), "w", encoding="utf-8") as f:
+            json.dump(provenance, f, ensure_ascii=True)
+            f.write("\n")
+        copied.append(PROVENANCE)
     # The claude-headless transcripts belong to the run too — copy each .sid's
     # file next to the answers so the archive survives child-home cleanup.
-    for name in os.listdir(dest):
+    for name in list(copied):
         if not name.endswith(".sid"):
             continue
         sid = read(os.path.join(dest, name)).strip()
@@ -360,35 +494,48 @@ def archive(run_dir, prefix, dest):
                     break
             if found:
                 break
+    # This directory may already hold a previous collection of the same key.
+    # Keep the archive's inventory in sync (notably a rejected stale verdict).
+    for name in set(os.listdir(dest)) - set(copied):
+        if name in (PROVENANCE, "verdict.json", "report.md") or name.startswith(base + ".") or (
+            name.startswith(base + "-") and ".txt" in name
+        ):
+            path = os.path.join(dest, name)
+            if os.path.islink(path) or os.path.isfile(path):
+                os.unlink(path)
     return sorted(copied)
 
 
+def author_name(author):
+    return author.strip().strip("[]").lower() if isinstance(author, str) else ""
+
+
+def author_backend(backends, author, legacy=False):
+    a = author_name(author)
+    if not a:
+        return None
+    for b in backends:
+        if b["suffix"].lower() == a:
+            return b
+    matches = [b for b in backends if b["backend"].lower() == a
+               or (b.get("model") or "").lower() == a
+               or (b.get("model") or "").lower().endswith("/" + a)]
+    if not matches and legacy:
+        matches = [b for b in backends if a in (b.get("model") or "").lower()]
+    return matches[0] if len(matches) == 1 else None
+
+
 def merge_verdict(backends, verdict):
-    """Attach verdict buckets to backend findings and keep a per-backend
-    bucket tally. author -> backend: the inventory names either the suffix
-    (codex, opencode-2) or the model that ran (hy4, glm-5.2:free)."""
-    if not isinstance(verdict, dict):
-        return
-    vf = verdict.get("findings")
-    if not isinstance(vf, list):
+    """Attach legacy verdict buckets to backend findings for --stats."""
+    if not isinstance(verdict, dict) or not isinstance(verdict.get("findings"), list):
         return
     for b in backends:
         b["buckets"] = {}
-    def be_find_backend(author):
-        a = (author or "").strip().strip("[]").lower()
-        for b in backends:
-            if b["suffix"].lower() == a or b["backend"].lower() == a:
-                return b
-        for b in backends:
-            m = (b.get("model") or "").lower()
-            if m and (m == a or m.endswith("/" + a) or a in m):
-                return b
-        return None
-    for vf_item in vf:
+    for vf_item in verdict["findings"]:
         if not isinstance(vf_item, dict):
             continue
         bucket = str(vf_item.get("bucket") or "").lower()
-        b = be_find_backend(vf_item.get("author"))
+        b = author_backend(backends, vf_item.get("author"), legacy=not verdict.get("run_id"))
         if b is None or bucket not in ("corroborated", "verified", "minor", "dropped", "disagreed"):
             continue
         b["buckets"][bucket] = b["buckets"].get(bucket, 0) + 1
@@ -403,6 +550,60 @@ def merge_verdict(backends, verdict):
     for b in backends:
         if not b["buckets"]:
             b.pop("buckets")
+
+
+def has_arbitration(verdict):
+    return (type(verdict.get("round")) is int and verdict["round"] >= 1
+            and isinstance(verdict.get("findings"), list))
+
+
+def summarize_verdict(backends, verdict):
+    # The judge groups claims by mechanism, not file/line. Keep those decisions,
+    # but compute independence here from the recorded answering model families.
+    for key in ARBITRATION_FIELDS:
+        verdict.pop(key, None)  # only the collector may supply these counts
+    if not has_arbitration(verdict):
+        return  # legacy inventories have no machine-readable arbitration summary
+    findings = verdict["findings"]
+    roles = {"role:" + name for name in ("correctness", "security", "design", "execution")}
+    known = FAMILIES - {"openrouter", "other"}
+    host = verdict.get("host_family")
+    groups, dismissed = {}, []
+    severity = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+    for item in findings:
+        if not isinstance(item, dict) or type(item.get("n")) is not int:
+            continue
+        bucket = str(item.get("bucket") or "").lower()
+        if bucket == "dropped":
+            reason = item.get("reason")
+            dismissed.append({"n": item["n"], "reason": reason if isinstance(reason, str) else None})
+        if bucket not in ("verified", "corroborated"):
+            continue
+        group = item.get("group", item["n"])
+        if type(group) is not int:
+            continue
+        author = author_name(item.get("author"))
+        if author in roles:
+            family = host
+        elif author == "role:ponytail":
+            family = None  # a verified lens finding can be real, but never independent
+        else:
+            b = author_backend(backends, author)
+            if not b or not b.get("answer_sha256"):
+                continue
+            family = b["family"]
+        level = severity.get(str(item.get("severity")).upper(), 0)
+        g = groups.setdefault(group, {"level": level, "families": set()})
+        g["level"] = max(g["level"], level)
+        if isinstance(family, str) and family in known:
+            g["families"].add(family)
+    verdict.update(confirmed_high=0, corroborated_medium=0, single_medium=0, dismissed=dismissed)
+    for g in groups.values():
+        if g["level"] >= severity["HIGH"]:
+            verdict["confirmed_high"] += 1
+        elif g["level"] == severity["MEDIUM"]:
+            key = "corroborated_medium" if len(g["families"]) >= 2 else "single_medium"
+            verdict[key] += 1
 
 
 def collect(run_dir, prefix, jdir):
@@ -423,51 +624,60 @@ def collect(run_dir, prefix, jdir):
             md = [f for f in os.listdir(run_dir) if f.endswith(".prompt.md")]
             prompt_file = os.path.join(run_dir, md[0]) if len(md) == 1 else None
     prompt = read(prompt_file) if prompt_file else None
-    dest = os.path.join(jdir, "%s__%s" % (base, prefix_name))
-    files = archive(run_dir, prefix, dest)
+    run_id = read(prefix + ".run-id").strip() or None
+    provenance = read_provenance(run_dir, prefix, run_id)
+    digest = provenance.get("diff_sha256")
+    dest = os.path.join(jdir, "%s__%s%s" % (base, prefix_name, "__" + digest if digest else ""))
     backends = [collect_backend(run_dir, prefix_name, s, secs) for s in names]
     # The judge's verdict, when the review skill wrote one: fold each finding's
     # bucket into the backend that raised it so --stats can score precision,
     # not just volume. Matching is by author (a backend suffix or the model it
     # ran) plus file+line — a loose join, because the judge rewrites claims.
-    vfile = os.path.join(run_dir, "verdict.json")
-    verdict = None
-    if os.path.isfile(vfile):
-        try:
-            verdict = json.loads(read(vfile))
-        except ValueError:
-            verdict = None
+    vfile, report = prefix_name + ".verdict.json", prefix_name + ".report.md"
+    if not run_id and not os.path.lexists(os.path.join(run_dir, vfile)):
+        vfile, report = "verdict.json", "report.md"
+    verdict = json_object(os.path.join(run_dir, vfile))
+    # The patch and the launched roster both matter: two reviews of the same
+    # bytes may use different prompts or reviewers.
+    if verdict is not None and ((verdict.get("diff_sha256"), verdict.get("run_id")) != (digest, run_id)
+                                or (run_id and not has_arbitration(verdict))):
+        verdict = None
+    judge_files = (vfile, report) if verdict is not None else (report,) if not (digest or run_id) else ()
+    files = archive(run_dir, prefix, names, dest, provenance, judge_files, prompt_file)
+    if verdict is not None:
         merge_verdict(backends, verdict)
+        summarize_verdict(backends, verdict)
     row = {
         "v": 1, "ts": int(time.time()),
         "session": {"id": session_id, "slug": slug},
-        "run_dir": run_dir, "prefix": prefix_name,
+        "run_dir": run_dir, "prefix": prefix_name, "run_id": run_id,
         "prompt": prompt, "prompt_file": os.path.basename(prompt_file) if prompt_file else None,
         "archive": os.path.relpath(dest, jdir),
         "backends": backends,
         "verdict": verdict,
-        "judge_report": "report.md" if "report.md" in files else None,
+        "judge_report": report if report in files else None,
         "files": files,
+        **{key: provenance.get(key) for key in PROVENANCE_FIELDS},
     }
     return row
 
 
 def upsert(jdir, row):
-    """One row per (run_dir, prefix): a re-collect after report.md lands
-    replaces the earlier row, never duplicates."""
+    """Re-collecting the same patch updates only that row (legacy hash: null)."""
     path = os.path.join(jdir, INDEX)
     os.makedirs(jdir, exist_ok=True)
     lock_path = os.path.join(jdir, ".lock")
     with open(lock_path, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         rows = []
+        key = (row["run_dir"], row["prefix"], row["diff_sha256"])
         if os.path.isfile(path):
             for line in read_lines(path):
                 try:
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if (r.get("run_dir"), r.get("prefix")) == (row["run_dir"], row["prefix"]):
+                if isinstance(r, dict) and (r.get("run_dir"), r.get("prefix"), r.get("diff_sha256")) == key:
                     continue
                 rows.append(line)
         rows.append(json.dumps(row, ensure_ascii=False))
@@ -635,6 +845,25 @@ def _reparse_locked(jdir, path):
     return 0
 
 
+@contextmanager
+def prefix_lock(prefix, owner):
+    # Same atomic noclobber lock as ask.sh. The launching process already holds
+    # it during automatic collect; a manual collector owns it through upsert.
+    lock = prefix + ".lock"
+    if owner:
+        if read(lock).strip() != owner or not pid_alive(owner):
+            raise ValueError("ask.sh no longer owns " + lock)
+        yield
+        return
+    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            print(os.getpid(), file=f)
+        yield
+    finally:
+        os.unlink(lock)
+
+
 def main(argv):
     args = argv[1:]
     jdir = journal_dir()
@@ -652,6 +881,13 @@ def main(argv):
         return stats(jdir)
     if args[0] == "--reparse":
         return reparse(jdir)
+    if args[0] == "--capture-provenance":  # ask.sh internal, while holding the prefix lock
+        try:
+            capture_provenance(*args[1:])
+        except (OSError, ValueError, TypeError) as e:
+            print("journal: provenance unavailable: %s" % e, file=sys.stderr)
+            return 2
+        return 0
     run_dir = os.path.abspath(args[0])
     prefix_only = None
     if "--prefix" in args:
@@ -662,15 +898,21 @@ def main(argv):
         return 2
     prefixes = [prefix_only] if prefix_only else \
         [f[:-4] for f in os.listdir(run_dir) if f.endswith(".run")]
-    n = 0
+    owner = args[args.index("--lock-owner") + 1] if prefix_only and "--lock-owner" in args else None
+    n = rc = 0
     for p in prefixes:
-        row = collect(run_dir, os.path.join(run_dir, p), jdir)
-        if row is None:
-            continue
-        upsert(jdir, row)
-        n += 1
+        prefix = os.path.join(run_dir, p)
+        try:
+            with prefix_lock(prefix, owner):
+                row = collect(run_dir, prefix, jdir)
+                if row is not None:
+                    upsert(jdir, row)
+                    n += 1
+        except (OSError, ValueError) as e:
+            print("journal: %s: %s" % (p, e), file=sys.stderr)
+            rc = 2
     print("journal: %d run(s) recorded -> %s" % (n, jdir))
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

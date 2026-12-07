@@ -129,6 +129,25 @@ reviewers see a snapshot, not your working tree. reports separate **corroborated
 | `loop` | fix → review again, up to three rounds |
 | `no-train` | excludes reviewers without a `no training` verdict for that run |
 
+### using the journal as a review gate
+
+`scripts/journal.py --path` gives the directory containing `index.jsonl`. For a
+committed PR review, check `repo`, `head_sha`, `base_sha` (the merge base for a
+three-dot review), `tip_sha` (the actual right endpoint), and `diff_sha256`.
+Compare the digest to the SHA-256 of your own pinned diff, not to the prompt or
+reviewer's text. Use the fixed `diff_cmd` documented in `scripts/snapshot.sh`
+with `<base_sha> <tip_sha> -- .` from a clean checkout. Config/secret exclusions
+and different Git attributes or custom diff drivers can change the bytes; an
+unfiltered diff that does not match is not evidence that the whole PR was reviewed.
+
+Each archived run includes `review.provenance.json` and the hashed `.diff` and
+`.manifest` files when `ask.sh` verified them. `backends[].answer_sha256` hashes
+the saved answer file byte for byte; only an answering backend gets a hash.
+Use `backends[].family` to check reviewer independence and `verdict` for the
+judge's round and arbitration counts. A missing provenance, missing answer, or
+unbound verdict is not an approval. This is a local audit trail, not a signed
+attestation against someone who can write the journal.
+
 <h2 align="center">config reference (every key)</h2>
 
 there are two files, by design:
