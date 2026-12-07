@@ -31,10 +31,10 @@
 # a symlink out of the copy, is not stopped here — that needs an OS sandbox and
 # is out of scope. This raises the floor for #14/#12, it does not seal them.
 #
-# The change is written INTO the copy as two files the reviewers read directly,
-# so nobody needs git in the copy (there is no `.git` there anyway):
-#   review.diff      the unified diff under review
-#   review.manifest  one `STATUS<TAB>path` line per changed file (A/M/D/R…)
+# A diff review writes the artifacts into the copy (which has no `.git`):
+#   review.diff             the unified diff under review
+#   review.manifest         changed paths and exclusions
+#   review.provenance.json  source revisions and SHA-256 of both artifacts
 set -uo pipefail
 
 # The copy and its review.diff hold the user's source and may hold an untracked
@@ -76,6 +76,28 @@ case "$DIFF" in -*) echo "--diff must be a revision, not an option: $DIFF" >&2; 
 REPO="$(cd -- "$REPO" && pwd)" || { echo "cannot enter --repo: $REPO" >&2; exit 2; }
 git -C "$REPO" rev-parse --show-toplevel >/dev/null 2>&1 || { echo "--repo is not a git repo: $REPO" >&2; exit 2; }
 ROOT="$(git -C "$REPO" rev-parse --show-toplevel)"
+
+# Resolve refs once, before copying. The patch and its metadata must not resolve
+# HEAD/a moving branch independently. --end-of-options also protects the ends
+# of a user-supplied range, which can individually start with a dash.
+resolve_commit() { git -C "$ROOT" rev-parse --verify -q --end-of-options "$1^{commit}"; }
+head_sha="$(resolve_commit HEAD)" || head_sha=""
+base_sha=""; tip_sha=""; single=""
+EMPTY_TREE="$(git -C "$ROOT" hash-object -t tree /dev/null)" || exit 2
+resolve_endpoint() {
+  case "$1" in ''|HEAD) [ -n "$head_sha" ] && printf '%s\n' "$head_sha" ;; *) resolve_commit "$1" ;; esac
+}
+unknown_revision() { echo "snapshot: unknown revision or no merge base: $DIFF" >&2; exit 2; }
+case "$DIFF" in
+  '') ;;
+  uncommitted) base_sha="$head_sha" ;;
+  *...*)
+    left="$(resolve_endpoint "${DIFF%%...*}")" && tip_sha="$(resolve_endpoint "${DIFF#*...}")" || unknown_revision
+    base_sha="$(git -C "$ROOT" merge-base "$left" "$tip_sha")" || unknown_revision ;;
+  *..*)
+    base_sha="$(resolve_endpoint "${DIFF%%..*}")" && tip_sha="$(resolve_endpoint "${DIFF#*..}")" || unknown_revision ;;
+  *) single="$(resolve_endpoint "$DIFF")" || unknown_revision; base_sha="$single" ;;
+esac
 
 # Create a FRESH unique dir with mktemp instead of wiping --dest in place. This
 # script exists to PREVENT data loss and must never cause it: mktemp is atomic and
@@ -183,6 +205,9 @@ copy_one() { # copy_one <path>
   # .gitignore/.geminiignore go too: the copy holds no ignored files and no
   # .git, so they serve nothing — but gemini's read/search tools honor them,
   # and a hostile one blinds the reviewer to the tree while looking successful.
+  # The journal's provenance is generated here, never inherited from reviewed
+  # files (including a directory with that name). Without --diff it is absent.
+  case "$f" in review.provenance.json|review.provenance.json/*) return ;; esac
   snap_is_stripped "$f" && return
   # A control character (newline/tab) in a name is attacker-controlled; the diff
   # loop already refuses to list such a file, so do not copy it either, or the
@@ -227,9 +252,25 @@ DIFFOUT="$DEST/review.diff"
 # Remove anything the copy may have left at these exact paths before writing — a
 # repo that tracks its own review.diff must not have our write land on a copied
 # file (a symlink is already skipped in the copy, closing the out-of-tree case).
-rm -f -- "$DIFFOUT" "$MANOUT" "$DIFFOUT.try"
-: > "$DIFFOUT"; : > "$MANOUT"
-EMPTY_TREE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"   # git's canonical empty tree
+rm -f -- "$DIFFOUT" "$MANOUT" || exit 2
+: > "$DIFFOUT" && : > "$MANOUT" || exit 2
+
+# Canonical patch format. In the repo root, a gate appends <base_sha> <tip_sha>
+# -- . (use the empty tree for a root commit). Exclusions still apply: a PR
+# with withheld files won't match the hash of an unfiltered diff. Git attributes
+# and repository-specific diff driver settings can also affect patch bytes.
+PIN=(--no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ --full-index
+     --diff-algorithm=myers --indent-heuristic --unified=3 --inter-hunk-context=0
+     --find-renames=50% -l0 --submodule=short --ignore-submodules=none --no-relative -O /dev/null)
+DIFF_CMD="git -c core.quotePath=false -c diff.suppressBlankEmpty=false diff ${PIN[*]}"
+snap_diff() {
+  # Git detects --no-index before parsing options such as -O <orderfile>.
+  local mode=""
+  if [ "$1" = --no-index ]; then mode="$1"; shift; fi
+  git -C "$ROOT" -c core.quotePath=false -c diff.suppressBlankEmpty=false diff ${mode:+"$mode"} "${PIN[@]}" "$@"
+}
+REVS=("${base_sha:-$EMPTY_TREE}")
+[ -z "$tip_sha" ] || REVS+=("$tip_sha")
 
 # The tracked diff is a SINGLE `git diff` over all changed files, so a per-file
 # skip cannot happen inside it the way it does in the copy and the untracked loop.
@@ -242,8 +283,8 @@ EMPTY_TREE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"   # git's canonical empty 
 # bloat the artifact the reviewers actually read). checksize=1 uses the on-disk
 # working-tree size, so it only applies to the uncommitted diff.
 EXARGS=()
-build_excludes() { # build_excludes <rev> <checksize:0|1>
-  EXARGS=(); local f rev="$1" checksize="$2" sz
+build_excludes() { # build_excludes <checksize:0|1>; reads the NUL path list
+  EXARGS=(); local f checksize="$1" sz
   while IFS= read -r -d '' f; do
     if snap_is_diff_excluded "$f"; then
       EXARGS+=(":(exclude,literal)$f"); printf '%s (opencode/kilo config, held out of the diff)\n' "$f" >> "$skipped"; continue
@@ -255,24 +296,23 @@ build_excludes() { # build_excludes <rev> <checksize:0|1>
     if snap_is_secret "$f"; then
       EXARGS+=(":(exclude,literal)$f"); printf '%s (withheld: %s — secret, not in diff)\n' "$f" "$SECRET_RULE" >> "$skipped"; continue
     fi
-    if [ "$checksize" = 1 ] && [ -f "$ROOT/$f" ]; then
+    if [ "$checksize" = 1 ] && [ ! -L "$ROOT/$f" ] && [ -f "$ROOT/$f" ]; then
       sz=$(wc -c < "$ROOT/$f" 2>/dev/null); sz="${sz//[!0-9]/}"; [ -n "$sz" ] || sz=0
       [ "$sz" -gt "$MAX_FILE_BYTES" ] && { EXARGS+=(":(exclude,literal)$f"); printf '%s (over %s bytes, held out of the diff)\n' "$f" "$MAX_FILE_BYTES" >> "$skipped"; }
     fi
-  done < <(git -C "$ROOT" -c core.quotePath=false diff "$rev" --name-only -z 2>/dev/null)
+  done < "$changed"
 }
 
-# Pinned patch format for every write to review.diff: the user's diff.mnemonicPrefix,
-# noprefix, external, textconv or color config must not reshape what reviewers read.
-PIN=(--no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/)
+# Enumerate with renames off so BOTH sides are checked for a withheld path.
+# --name-only with rename detection can omit the old path.
+changed="$(mktemp "${DEST}.changed.XXXXXX")" || exit 2
+trap 'rm -f -- "$changed"' EXIT
+snap_diff --name-only --no-renames -z "${REVS[@]}" -- . > "$changed" || exit 2
 if [ "$DIFF" = "uncommitted" ]; then
-  # Tracked changes: working tree vs HEAD covers staged AND unstaged in one pass.
-  # No commit yet? Diff against the empty tree so everything reads as added.
-  base="$EMPTY_TREE"
-  git -C "$ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1 && base="HEAD"
-  build_excludes "$base" 1
-  git -C "$ROOT" -c core.quotePath=false diff "${PIN[@]}" "$base" -- . ${EXARGS[@]+"${EXARGS[@]}"} >> "$DIFFOUT" 2>/dev/null || true
-  git -C "$ROOT" -c core.quotePath=false diff "$base" --name-status -- . ${EXARGS[@]+"${EXARGS[@]}"} >> "$MANOUT" 2>/dev/null || true
+  # Working tree vs captured HEAD covers staged AND unstaged in one pass.
+  build_excludes 1
+  snap_diff "${REVS[@]}" -- . ${EXARGS[@]+"${EXARGS[@]}"} >> "$DIFFOUT" || exit 2
+  snap_diff --name-status "${REVS[@]}" -- . ${EXARGS[@]+"${EXARGS[@]}"} >> "$MANOUT" || exit 2
   # Untracked-not-ignored files are additions: git diff vs HEAD never shows them.
   git -C "$ROOT" ls-files -z --others --exclude-standard \
   | while IFS= read -r -d '' f; do
@@ -301,50 +341,23 @@ if [ "$DIFF" = "uncommitted" ]; then
       fi
       # --no-index against /dev/null renders the file as a brand-new addition.
       # It exits 1 when they differ (they always do) — that is success here.
-      git -C "$ROOT" -c core.quotePath=false diff "${PIN[@]}" --no-index -- /dev/null "$f" >> "$DIFFOUT" 2>/dev/null || true
-      printf 'A\t%s\n' "$f" >> "$MANOUT"
-    done
+      rc=0; snap_diff --no-index -- /dev/null "$f" >> "$DIFFOUT" || rc=$?
+      [ "$rc" -le 1 ] || exit 2
+      printf 'A\t%s\n' "$f" >> "$MANOUT" || exit 2
+    done || exit 2
 else
-  # ponytail: two known ceilings here, both shared with collect-context.sh, both
-  # low-impact because the orchestrators steer to ranges (main...HEAD). (1) For a
-  # bare single commit on a dirty/descendant tree `git diff <sha>` yields
-  # <sha>..worktree, not the commit's own patch — pass a range to review a commit
-  # precisely. (2) A clean MERGE commit shows empty here; collect-context recovers
-  # it with `diff-tree --no-commit-id -m --first-parent`, this does not. Add that
-  # fallback if merge-commit reviews ever matter.
-  # A revision or range. Gate on whether git can RESOLVE it, not on whether the
-  # diff is empty — a valid range with no changes (a branch not ahead of main) is
-  # empty AND legitimate, and must not be mistaken for a typo. `git diff` exits
-  # non-zero only when the revision itself does not resolve.
-  # Hold opencode config and secrets out of this diff too (checksize=0: range
-  # files carry the tip's content, not the on-disk one). On an invalid rev the
-  # inner name-only is empty, EXARGS stays empty, and the resolve check below
-  # still fails correctly.
-  build_excludes "$DIFF" 0
-  if git -C "$ROOT" -c core.quotePath=false diff "${PIN[@]}" "$DIFF" -- . ${EXARGS[@]+"${EXARGS[@]}"} > "$DIFFOUT.try" 2>/dev/null; then
-    if [ -s "$DIFFOUT.try" ]; then
-      mv "$DIFFOUT.try" "$DIFFOUT"
-      git -C "$ROOT" -c core.quotePath=false diff "$DIFF" --name-status -- . ${EXARGS[@]+"${EXARGS[@]}"} >> "$MANOUT" 2>/dev/null || true
-    else
-      # Valid revision, empty diff. Two sub-cases: a single commit on a clean tree
-      # (its patch is via `git show`), or a range that genuinely changed nothing.
-      rm -f "$DIFFOUT.try"
-      if git -C "$ROOT" -c core.quotePath=false show "${PIN[@]}" "$DIFF" -- . ${EXARGS[@]+"${EXARGS[@]}"} > "$DIFFOUT" 2>/dev/null && [ -s "$DIFFOUT" ]; then
-        git -C "$ROOT" -c core.quotePath=false show --name-status --format="" "$DIFF" -- . ${EXARGS[@]+"${EXARGS[@]}"} >> "$MANOUT" 2>/dev/null || true
-      else
-        # Genuinely no changes on a valid revision — leave review.diff empty and
-        # proceed. An empty diff is an honest "nothing to review", not a failure.
-        : > "$DIFFOUT"
-      fi
-    fi
-  else
-    # git could not resolve the revision at all — a typo. Fail loudly with no path
-    # on stdout, so the caller's `COPY="$(snapshot.sh …)"` comes back empty and the
-    # review aborts instead of running against a phantom clean change.
-    rm -f "$DIFFOUT.try"
-    echo "snapshot: unknown revision: $DIFF" >&2
-    exit 2
+  # A lone commit still means commit vs working tree when there are changes.
+  # On a clean match review that commit's own patch against its first parent
+  # (the empty tree for a root commit), with the same exclusions as a range.
+  if [ -n "$single" ] && [ ! -s "$changed" ]; then
+    base_sha="$(resolve_commit "$single^1")" || base_sha=""
+    tip_sha="$single"
+    REVS=("${base_sha:-$EMPTY_TREE}" "$tip_sha")
+    snap_diff --name-only --no-renames -z "${REVS[@]}" -- . > "$changed" || exit 2
   fi
+  build_excludes 0
+  snap_diff "${REVS[@]}" -- . ${EXARGS[@]+"${EXARGS[@]}"} > "$DIFFOUT" || exit 2
+  snap_diff --name-status "${REVS[@]}" -- . ${EXARGS[@]+"${EXARGS[@]}"} > "$MANOUT" || exit 2
 fi
 
 fi
@@ -404,9 +417,39 @@ set +f
 if [ -s "$skipped" ]; then
   { echo ""
     echo "# held out of this snapshot AND out of review.diff (a secret, symlink, submodule, opencode config, an over-cap file, or an unprintable name). Each line says which:"
-    sed 's/^/#   /' "$skipped"
-  } >> "$MANOUT" 2>/dev/null || true
+    LC_ALL=C sort -u "$skipped" | sed 's/^/#   /'
+  } >> "$MANOUT" || exit 2
 fi
 
 [ "$missing" -eq 0 ] || { echo "snapshot: the code under review is missing from the copy — not reviewing a tree without it (the partial copy is at $DEST)" >&2; exit 2; }
+if [ -n "$DIFF" ]; then
+  py="$(multi_python)" || { echo "snapshot: Python 3 is required for diff provenance" >&2; exit 2; }
+  "$py" - "$DEST" "$ROOT" "$head_sha" "$base_sha" "$tip_sha" "$DIFF_CMD" <<'PY' || exit 2
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+copy, root, head, base, tip, cmd = sys.argv[1:]
+# Retain only owner/repo. Keep origin (potentially with a token) off argv.
+origin = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=root,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode(errors="replace").strip()
+m = re.match(r"(?:[a-zA-Z][\w+.-]*://[^/]+/|[^/:]+:)([^?#]+)", origin)
+parts = m[1].strip("/").split("/") if m else []
+repo = "/".join(parts[-2:]) if len(parts) >= 2 else os.path.basename(root)
+if len(parts) >= 2 and repo.endswith(".git"):
+    repo = repo[:-4]
+
+def sha256(name):
+    digest = hashlib.sha256()
+    with (Path(copy) / name).open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+with (Path(copy) / "review.provenance.json").open("x", encoding="utf-8") as f:
+    json.dump(dict(repo=repo, head_sha=head or None, base_sha=base or None, tip_sha=tip or None,
+                   diff_sha256=sha256("review.diff"), manifest_sha256=sha256("review.manifest"),
+                   diff_cmd=cmd), f, ensure_ascii=True)
+    f.write("\n")
+PY
+fi
 printf '%s' "$DEST"

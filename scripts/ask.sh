@@ -541,6 +541,7 @@ run_opencode_one() { # run_opencode_one <out> <model> <fallback,csv> <name> [ope
       cat "$out"
     } > "${out}.tmp" && mv "${out}.tmp" "$out"
   fi
+  printf '%s\n' "$used" > "${out}.model"
   rm -f "${out}.partial" "${out}.partial.calls"
 }
 
@@ -584,39 +585,34 @@ multi_ask_terminated() {
 # the backend's own runner, which outlives a SIGKILLed ask.sh; a pid that is
 # gone means a leftover from a killed run -- not a reason to wait.
 ROSTER="${PREFIX}.run"
-# The check below and the marker writes after it are not one step; two ask.sh
-# started within the same second (two sub-agents on one $RUN) would both pass
-# and both launch. mkdir is atomic: whoever gets the directory does the check
-# and the writes, the other waits. Held for milliseconds, so a lock older than
-# a minute belongs to a crash, not a run. NOT mkdir: the uutils (Rust) coreutils
-# that Ubuntu 25.10+ ships answer 0 to BOTH of two racing mkdirs -- measured
-# 2026-09-07, 17 of 30 races on tmpfs, 30 of 30 on ext4; only the sequential
-# case fails. bash's own noclobber open is O_EXCL and needs no binary.
+check_running() {
+  local t="$1" sfx r rpid rstart rtimeout
+  { [ -s "$ROSTER" ] && cut -d' ' -f1 "$ROSTER"; printf '%s\n' "${SUFFIXES[@]}"; } | sort -u | while read -r sfx; do
+    r="${PREFIX}-${sfx}.txt.running"
+    [ -s "$r" ] || continue
+    read -r rpid rstart rtimeout _ < "$r" || continue
+    case "$rpid" in ''|*[!0-9]*) continue ;; esac
+    kill -0 "$rpid" 2>/dev/null || continue
+    case "$rstart" in ''|*[!0-9]*) rstart="$t" ;; esac
+    echo "ask.sh: a run with this prefix is still going: $sfx (pid $rpid, started $((t-rstart))s ago, timeout ${rtimeout:-?}s). Starting now would delete its answer. Wait for it: scripts/wait.sh --prefix \"$PREFIX\" -- or pass another --out-prefix." >&2
+    exit 2
+  done
+}
+# Hold the lock through automatic collect. Once the last .running vanishes,
+# a new invocation must still wait until the journal has read and archived
+# this invocation's files. Bash noclobber is atomic; uutils mkdir is not.
 LOCK="${PREFIX}.lock"; n=0
 until ( set -o noclobber; echo "$$" > "$LOCK" ) 2>/dev/null; do
-  # The holder's pid is in the file; a holder that is gone (SIGKILLed inside
-  # these few milliseconds) must not cost every later run a minute and a
-  # hand-deleted file. Take over.
-  read -r lpid < "$LOCK" 2>/dev/null || lpid=""
+  check_running "$(date +%s)" || exit 2
+  read -r lpid 2>/dev/null < "$LOCK" || lpid=""
   case "$lpid" in ''|*[!0-9]*) ;; *) kill -0 "$lpid" 2>/dev/null || rm -f "$LOCK" ;; esac
   n=$((n+1))
-  [ "$n" -lt 60 ] || { echo "ask.sh: $LOCK held for a minute by pid ${lpid:-?} — remove it and retry" >&2; exit 2; }
+  [ "$n" -lt 60 ] || { echo "ask.sh: $LOCK held by pid ${lpid:-?} — wait for it or pass another --out-prefix" >&2; exit 2; }
   sleep 1
 done
 trap 'rm -f "$LOCK"' EXIT
-# After the lock, not before: a wait for it would otherwise be counted into
-# every backend's start and duration.
 now="$(date +%s)"
-{ [ -s "$ROSTER" ] && cut -d' ' -f1 "$ROSTER"; printf '%s\n' "${SUFFIXES[@]}"; } | sort -u | while read -r sfx; do
-  r="${PREFIX}-${sfx}.txt.running"
-  [ -s "$r" ] || continue
-  read -r rpid rstart rtimeout _ < "$r" || continue
-  case "$rpid" in ''|*[!0-9]*) continue ;; esac
-  kill -0 "$rpid" 2>/dev/null || continue
-  case "$rstart" in ''|*[!0-9]*) rstart="$now" ;; esac
-  echo "ask.sh: a run with this prefix is still going: $sfx (pid $rpid, started $((now-rstart))s ago, timeout ${rtimeout:-?}s). Starting now would delete its answer. Wait for it: scripts/wait.sh --prefix \"$PREFIX\" -- or pass another --out-prefix." >&2
-  exit 2
-done || exit 2
+check_running "$now" || exit 2
 
 # The roster, then every marker, THEN the launches: a reader that arrives
 # mid-launch must see the whole run, not the backends started so far -- a
@@ -656,9 +652,30 @@ started() { # started <out> -> 0 to go on, 1 to stand down
 # One run one nonce: the subshells inherit it and will not touch a marker a
 # newer run has already claimed, even if the dead parent's pid was reused.
 NONCE="$$.$RANDOM$RANDOM"
+# Preserve verified bytes before reviewers get the copy. A real git checkout
+# can track a file with this name; it is not from snapshot.sh. Metadata loss
+# leaves an unbound review, rather than blocking a regular ask.
+run_id_ok=0; jpy=""
+if rm -f -- "${PREFIX}.provenance.json" "${PREFIX}.diff" "${PREFIX}.manifest" \
+   && printf '%s\n' "$NONCE" > "${PREFIX}.run-id"; then
+  run_id_ok=1
+  prov="$REPO_DIR/review.provenance.json"
+  if [ -f "$prov" ] && [ ! -L "$prov" ] && ! git -C "$REPO_DIR" rev-parse --show-toplevel >/dev/null 2>&1; then
+    jpy="$(multi_python 2>/dev/null)" && "$jpy" "$SELF_DIR/journal.py" --capture-provenance "$REPO_DIR" "$PREFIX" \
+      || echo "journal: reviewing without diff provenance" >&2
+  fi
+fi
+rm -f -- "${PREFIX}.verdict.json" "${PREFIX}.report.md"
 for i in "${!NAMES[@]}"; do
   out="${PREFIX}-${SUFFIXES[$i]}.txt"
-  rm -f "$out" "${out}.dead" "${out}.dead.log" "${out}.log" "${out}.running" "${out}.trains" "${out}.kilo-training" "${out}.sid"
+  rm -f "$out" "${out}.dead" "${out}.dead.log" "${out}.log" "${out}.running" "${out}.trains" "${out}.kilo-training" \
+      "${out}.sid" "${out}.model" "${out}.jsonl" "${out}.calls" "${out}.error" "${out}.partial"
+  route="-"
+  case "${URLS[$i]}" in
+    https://openrouter.ai|https://openrouter.ai/*) route=openrouter ;;
+    https://api.deepseek.com|https://api.deepseek.com/*) route=deepseek ;;
+  esac
+  printf '%s %s %s\n' "${TYPES[$i]}" "$route" "${NAMES[$i]}" > "${out}.type"
   # Who runs it, since when, and for how long at most: an empty marker said
   # "alive" and nothing else, and a judge looking at an empty answer beside it
   # could not tell three minutes in from thirty (#27). Our pid for now; the
@@ -672,7 +689,6 @@ printf '%s\n' "${SUFFIXES[@]}" > "${ROSTER}.tmp" && mv -f "${ROSTER}.tmp" "$ROST
 # The exact question sent — the journal keeps it with the run so a later look
 # back does not have to guess which prompt file was current at launch time.
 printf '%s' "$QUESTION" > "${PREFIX}.prompt"
-rm -f "$LOCK"; trap - EXIT
 
 # And last thing: record how long it took (wait.sh reports it, and #28 is
 # about knowing which backend is the slow one), THEN drop the marker, so no
@@ -792,8 +808,11 @@ echo "wrote: $wrote"
 # contract — a broken journal must never fail a review that just succeeded.
 case "${MULTI_JOURNAL:-$MULTI_JOURNAL_CFG}" in
   0|false|no|off) ;;
-  *) jpy="$(multi_python 2>/dev/null)" \
-     && "$jpy" "$SELF_DIR/journal.py" "$(dirname "$PREFIX")" --prefix "$(basename "$PREFIX")" \
-     || echo "journal: collect failed (the run itself is unaffected)" >&2 ;;
+  *) if [ "$run_id_ok" -eq 1 ] && { [ -n "$jpy" ] || jpy="$(multi_python 2>/dev/null)"; }; then
+       "$jpy" "$SELF_DIR/journal.py" "$(dirname "$PREFIX")" --prefix "$(basename "$PREFIX")" --lock-owner "$$" \
+         || echo "journal: collect failed (the run itself is unaffected)" >&2
+     else
+       echo "journal: collect skipped (run metadata unavailable)" >&2
+     fi ;;
 esac
 [ "$alive" -gt 0 ]

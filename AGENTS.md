@@ -19,9 +19,9 @@
 
 ## Журнал прогонов
 
-- `ask.sh` в конце каждого прогона вызывает `scripts/journal.py` — best-effort, падение журнала не валит прогон. Журнал живёт в `$MULTI_HOME/journal` (не в /tmp и переживает недельную чистку run-диров): `index.jsonl` — по строке на (run_dir, prefix), плюс архив-каталог `<run>__<prefix>/` с файлами прогона. Снапшоты и `*.running` в архив не идут — воспроизводимый мусор.
+- `ask.sh` в конце каждого прогона вызывает `scripts/journal.py` — best-effort, падение журнала не валит прогон. В `$MULTI_HOME/journal/index.jsonl` одна строка на `(run_dir, prefix, diff_sha256)`, у каждой свой архив. Без provenance хеш `null`, старый формат читается. Дерево снапшота и `*.running` в архив не идут; метаданные диффа идут.
 - Токены собираются по артефактам, а не по имени бэкенда: `.jsonl` → opencode/kilo (`step_finish`), `tokens used` в `.log` → codex (только total), `.sid` → дочерний транскрипт claude-headless (полный usage). gemini/agy/devin ничего не сообщают — поле `null`, это честно, а не «0».
-- Повторный collect перезаписывает строку: скилл code-review дёргает `journal.py "$RUN"` после записи `report.md` и `verdict.json` (инвентори находок машинкой: `{n, author, file, line, severity, bucket}`; bucket — corroborated/verified/minor/dropped/disagreed), и оба попадают в тот же архив. Бакеты мержатся в backend'и по author (суффикс или модель) — так у каждой модели считаются подтверждённые и дропнутые находки, не просто «заявила N». `journal.py --stats` — табло по моделям: прогоны, фейлы, медиана времени и токенов, находки/прогон, cfm/drp.
+- Повторный collect обновляет только строку того же диффа. Скилл code-review записывает `<prefix>.report.md` и `<prefix>.verdict.json` с хешем ревьюируемого диффа и собирает их в тот же архив. Счётчики вердикта считаются по механизмам (`group`) и фактически ответившим семействам моделей, не по харнессам. Старые `buckets` по-прежнему питают `journal.py --stats`.
 - Выключатели: `journal = false` в config.toml или `MULTI_JOURNAL=0`. В тестах журнал пишется в фейковый `$MULTI_HOME` — изолировано.
 
 ## Адаптеры харнессов

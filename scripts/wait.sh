@@ -57,12 +57,20 @@ read_marker() { # read_marker <running-file> -> 0 and RPID/RSTART/RTIMEOUT when 
   case "$RPID" in ''|*[!0-9]*) RPID=""; return 1 ;; esac
   kill -0 "$RPID" 2>/dev/null || { RPID=""; return 1; }
 }
+prefix_busy() {
+  local pid
+  read -r pid 2>/dev/null < "${PREFIX}.lock" || return 1
+  case "$pid" in ''|*[!0-9]*|0) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
+}
 any_running() {
   local b
   for b in $(roster); do
     read_marker "${PREFIX}-${b}.txt.running" && return 0
   done
-  return 1
+  # Backend markers disappear before ask.sh finishes the automatic journal
+  # collect. Do not send the judge racing the collector for the prefix lock.
+  prefix_busy
 }
 
 t0="$(date +%s)"
@@ -103,4 +111,8 @@ for b in $(roster); do
     printf '%-12s %-8s FAILED: finished with no answer and no marker\n' "$b" "$took"
   fi
 done
+if [ "$rc" -eq 0 ] && prefix_busy; then
+  echo "wait.sh: prefix still finalizing: $PREFIX" >&2
+  rc=1
+fi
 exit "$rc"

@@ -405,10 +405,16 @@ function, even the same line with a different mechanism is two findings, and
 they stay two. When in doubt, keep them apart: a duplicate costs the reader one
 line, a merge costs them a bug.
 
-- **Corroborated** — two or more reviewers from different families (the host
-  model's roles / Codex / OpenCode / OpenRouter / Gemini) named the same
-  mechanism. Two of your own role passes agreeing is one family, not two. Leads the report; independent
-  agreement is the strongest evidence this pipeline produces.
+- **Corroborated** — two or more independent model families named the same
+  mechanism. Read `backends[].family` from the row matching `$RUN`, the actual
+  prefix basename, and `${PREFIX}.run-id` (`journal.py --path` gives the index
+  directory). Count only reviewers with answers. If the current row is missing,
+  use the actual backend models in their runner sidecars; an unknown model
+  family does not count as independent.
+  The actual model after fallback determines its family, not the launcher:
+  DeepSeek through OpenCode and OpenRouter is still one family. `openrouter`
+  and `other` mean the underlying family could not be established; neither
+  proves independence. Your host roles all share the host model's family.
 - **Single-source** — one reviewer. Check each before the user sees it: open the
   cited lines, confirm it is real and reachable. In `ultra`, spawn one
   `verify` per finding instead and take its verdict.
@@ -445,7 +451,7 @@ not a schema — drop empty sections, and match the surrounding conversation.
 # 🔍 Multi-review — <target> · <mode>
 Reviewers: <host> <n roles> · Codex <effective effort from run log> · OpenCode <model> · ponytail (lens: same judge, different ruleset)
 Code sent to reviewers that may train or whose policy is unknown: <backend and model for every yes or unknown line in the runner-written .trains sidecars (one line per model that was sent the prompt, fallbacks included; the worst verdict counts); none if every line is no>
-Families that ran: <k> — <e.g. Claude, OpenAI, OpenCode/free> · missing: <who, and why — or "none">
+Families that ran: <k> — <e.g. anthropic, openai, deepseek> · missing: <who, and why — or "none">
 <one line if something was missing or died, and why>
 
 ## 📋 Everything raised (<N>)
@@ -479,20 +485,36 @@ Families that ran: <k> — <e.g. Claude, OpenAI, OpenCode/free> · missing: <who
 <Ship it, or fix these first.> <If ultra: is the task actually done, and what is missing.>
 ```
 
-Leave the report on disk too: write it to `$RUN/report.md`, and next to it
-`$RUN/verdict.json` — the same inventory as data, one entry per number:
+Use the actual `--out-prefix` from `ask.sh` (e.g. `PREFIX="$RUN/review"`).
+Write the report to `${PREFIX}.report.md` and the full inventory to
+`${PREFIX}.verdict.json`, even if `findings` is empty:
 
 ```json
-{"findings":[{"n":1,"author":"codex","file":"src/x.py","line":12,
-              "severity":"HIGH","bucket":"corroborated"}]}
+{"round":1,"run_id":"<value from the prefix's .run-id>","diff_sha256":null,"host_family":"anthropic","findings":[
+  {"n":1,"group":1,"author":"codex","file":"src/x.py","line":12,"severity":"HIGH","bucket":"verified"},
+  {"n":2,"group":2,"author":"opencode","file":"src/y.py","line":8,"severity":"MEDIUM","bucket":"dropped","reason":"Pre-existing; the base has the same branch."}
+]}
 ```
 
-`author` is the reviewer's bracketed name from the inventory (`codex`,
-`opencode`, `openrouter`, a role name, `ponytail`); `bucket` is one of
-`corroborated`, `verified`, `minor`, `dropped`, `disagreed`. Then re-run the
-journal collector so both land in the permanent archive — `"$SCRIPTS/journal.py"
-"$RUN"`. All three files are safe to skip when the session gave no `$RUN` (the
-journal already holds the run itself).
+- Copy `run_id` from `${PREFIX}.run-id` and `diff_sha256` from
+  `${PREFIX}.provenance.json` (use `null` if absent). Set `round` to `1` for the
+  first pass, `2` for the follow-up after fixes, and increment if looping.
+- Use the exact roster suffix for each backend `author`, or `role:<name>` for
+  a host reviewer, e.g. `role:correctness`. Set `host_family` from the actual host model (`openai`,
+  `anthropic`, `google`, `deepseek`, `devin`, `hy4`, `amazon`, or `other`).
+- Set `group` to the first inventory number for that mechanism, independent
+  of file or line. Use the judged `severity` for kept claims and the same
+  severity for all kept claims in a group. Keep the existing buckets:
+  `corroborated`, `verified`, `minor`, `dropped`, `disagreed`. Put a confirmed
+  defect in `corroborated` or `verified` even if you also discuss disagreement
+  in the report. Every `dropped` claim gets a `reason`.
+
+Re-collect with `"$SCRIPTS/journal.py" "$RUN" --prefix "$(basename "$PREFIX")"`.
+The archived verdict keeps the inventory and the index adds `confirmed_high`
+(HIGH or CRITICAL), `corroborated_medium`, and `single_medium` as counts of
+kept mechanisms, plus `dismissed` as `[{n, reason}]`. Check that the indexed
+verdict belongs to this prefix and patch; an unbound or stale verdict is not
+attached to a diff review.
 
 Then stop. Offer to fix the top findings or to re-run deeper — do not do either
 unprompted.
